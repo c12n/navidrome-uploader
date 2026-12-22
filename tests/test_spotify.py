@@ -99,7 +99,7 @@ DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
 BASE = f"http://127.0.0.1:{PORT}"
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN="test-token-123",
     SPOTIFY_EMBED_BASE=BASE, ITUNES_API_BASE=BASE,
     MUSICBRAINZ_API_BASE=BASE, LRCLIB_API_BASE=BASE,

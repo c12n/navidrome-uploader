@@ -103,8 +103,16 @@ a URL, view history, Settings with a connection test; the token is
 kept in Windows secure storage. Built by GitHub Actions
 (windows-latest) into a zip — see `windows-app/README-windows.md`.
 
-Version 1.4.0 is a Windows-only release (the iOS app stays at
-0.6.0): resumable chunked uploads, CUE sheet album splitting, .m3u
+Version 1.5.0 is a Windows and server release (the iOS app stays
+at 0.6.0): a full audit fix pass. Uploads no longer stop after 8
+chunked files a day, duplicate detection keeps non-English titles
+distinct (and never groups a live version with the studio cut),
+playlists actually create in Navidrome and are never replaced by
+a partial list, retries after a lost reply return the stored
+result instead of duplicating songs, album bundles save
+all-or-nothing, and the server refuses unauthenticated bodies and
+private-network links before reading them. Version 1.4.0 added
+resumable chunked uploads, CUE sheet album splitting, .m3u
 playlist creation in Navidrome, a pre-upload tag review whose edits
 are applied on the server, a system tray mode with optional
 start-with-Windows, an Explorer right-click "Send to Navidrome"

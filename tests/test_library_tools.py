@@ -15,7 +15,7 @@ LIB = os.path.join(TMP, "music")
 DATA = os.path.join(TMP, "data")
 os.makedirs(os.path.join(LIB, "Sorted"))
 os.makedirs(DATA)
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN="test-token-123",
     NAVIDROME_URL="", NAVIDROME_USER="", NAVIDROME_PASSWORD="",
     TORBOX_API_KEY="", PREMIUMIZE_API_KEY="")

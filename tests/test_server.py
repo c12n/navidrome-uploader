@@ -16,7 +16,7 @@ LIB = os.path.join(TMP, "music")
 DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN="test-token-123",
     NAVIDROME_URL="", NAVIDROME_USER="", NAVIDROME_PASSWORD="",
 )
@@ -49,20 +49,31 @@ check("file upload saved", r.status_code == 200 and r.json()["saved_as"] == "My 
 check("file is in library", os.path.exists(os.path.join(LIB, "My Song.mp3")))
 
 r = client.post("/upload", headers=H, files={"file": ("My Song.mp3", FAKE_MP3)})
-check("duplicate gets (2) suffix", r.status_code == 200 and r.json()["saved_as"] == "My Song (2).mp3", r.text)
+check("identical re-upload returns stored result (1.5.0)",
+      r.status_code == 200 and r.json().get("already_saved") is True
+      and r.json()["saved_as"] == "My Song.mp3", r.text)
+
+r = client.post("/upload", headers=H, files={"file": ("My Song.mp3", FAKE_MP3 + b"x")})
+check("different bytes same name gets (2) suffix", r.status_code == 200 and r.json()["saved_as"] == "My Song (2).mp3", r.text)
 
 r = client.post("/upload", headers=H, files={"file": ("notes.txt", b"hello")})
 check("non-audio rejected 415", r.status_code == 415, r.text)
 
-r = client.post("/upload", headers=H, files={"file": ("../../evil.mp3", FAKE_MP3)})
-check("path traversal stripped to basename", r.status_code == 200 and r.json()["saved_as"] == "evil.mp3"
+r = client.post("/upload", headers=H, files={"file": ("../../evil.mp3", FAKE_MP3 + b"y")})
+check("path traversal flattened inside library", r.status_code == 200
+      and r.json()["saved_as"].endswith("evil.mp3")
+      and os.path.exists(os.path.join(LIB, r.json()["saved_as"]))
       and not os.path.exists(os.path.join(TMP, "evil.mp3")), r.text)
 
-# Direct audio URL: serve FAKE_MP3 from a local server.
+# Direct audio URL: serve a real FLAC from a local server (the
+# direct route validates audio content since 1.5.0).
+import subprocess
 serve_dir = os.path.join(TMP, "serve")
 os.makedirs(serve_dir)
-with open(os.path.join(serve_dir, "track.flac"), "wb") as fh:
-    fh.write(FAKE_MP3)
+subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i",
+                "sine=frequency=330:duration=1", "-codec:a", "flac",
+                os.path.join(serve_dir, "track.flac")],
+               capture_output=True, check=True)
 handler = lambda *a, **kw: SimpleHTTPRequestHandler(*a, directory=serve_dir, **kw)  # noqa: E731
 httpd = HTTPServer(("127.0.0.1", 0), handler)
 threading.Thread(target=httpd.serve_forever, daemon=True).start()

@@ -57,7 +57,7 @@ const List<String> kAudioExtensions = [
 
 /// This build's marketing version (kept in step with pubspec.yaml;
 /// the update checker compares it against GitHub's latest release).
-const String kAppVersion = '1.4.0';
+const String kAppVersion = '1.5.0';
 
 /// Numeric dotted-version compare: is [candidate] newer than
 /// [current]? ("0.10.0" > "0.9.9")
@@ -114,7 +114,10 @@ String baseName(String path) => path.replaceAll('\\', '/').split('/').last;
 
 class ApiException implements Exception {
   final String message;
-  const ApiException(this.message);
+  // HTTP status when the server answered, so callers can tell a
+  // definitive 404 (session gone) from a transient failure (1.5.0).
+  final int? statusCode;
+  const ApiException(this.message, {this.statusCode});
   @override
   String toString() => message;
 }
@@ -740,10 +743,17 @@ class AppState extends ChangeNotifier {
   Future<void> markWatchSeen(Set<String> keys) async {
     if (keys.isEmpty) return;
     watchSeen = {...watchSeen, ...keys};
-    // Cap the remembered set so it cannot grow forever; the oldest
-    // entries are the ones least likely to matter.
-    if (watchSeen.length > 5000) {
-      watchSeen = watchSeen.skip(watchSeen.length - 5000).toSet();
+    // Bound the remembered set by forgetting files that no longer
+    // exist (1.5.0). The old hard cap dropped the oldest entries
+    // whether or not the files were still there, and a folder
+    // past the cap began re-uploading its old songs.
+    if (watchSeen.length > 20000) {
+      watchSeen = watchSeen
+          .where((k) => File(k.split('|').first).existsSync())
+          .toSet();
+      if (watchSeen.length > 20000) {
+        watchSeen = watchSeen.skip(watchSeen.length - 20000).toSet();
+      }
     }
     await _prefs?.setStringList('windows.watchSeen', watchSeen.toList());
   }
@@ -904,6 +914,105 @@ final StreamController<List<String>> inboundPaths =
     StreamController<List<String>>.broadcast();
 final StreamController<List<String>> inboundUrls =
     StreamController<List<String>>.broadcast();
+
+// Broadcast streams drop events with no listener (1.5.0): paths or
+// links arriving before their page subscribed used to vanish.
+// Emitters buffer until a page drains them on subscribe.
+final List<List<String>> _pendingInboundPaths = [];
+final List<List<String>> _pendingInboundUrls = [];
+
+void emitInboundPaths(List<String> paths) {
+  if (paths.isEmpty) return;
+  if (inboundPaths.hasListener) {
+    inboundPaths.add(paths);
+  } else {
+    _pendingInboundPaths.add(paths);
+  }
+}
+
+void emitInboundUrls(List<String> urls) {
+  if (urls.isEmpty) return;
+  if (inboundUrls.hasListener) {
+    inboundUrls.add(urls);
+  } else {
+    _pendingInboundUrls.add(urls);
+  }
+}
+
+List<List<String>> takePendingInboundPaths() {
+  final out = [..._pendingInboundPaths];
+  _pendingInboundPaths.clear();
+  return out;
+}
+
+List<List<String>> takePendingInboundUrls() {
+  final out = [..._pendingInboundUrls];
+  _pendingInboundUrls.clear();
+  return out;
+}
+
+/// Inbox file safety net for Explorer multi-select (1.5.0):
+/// Windows starts one process per selected file, and the
+/// single-instance pipe has no retry, so a burst can lose files.
+/// Every launch first appends its --add paths here; the running
+/// instance drains the file (own launch included — the queue's
+/// duplicate detection absorbs the double delivery).
+File? _inboxFile() {
+  try {
+    final base = Platform.environment['LOCALAPPDATA'];
+    final dir = Directory(base != null && base.isNotEmpty
+        ? '$base\\NaviUpload'
+        : '${Directory.systemTemp.path}\\NaviUpload');
+    dir.createSync(recursive: true);
+    return File('${dir.path}\\inbox.jsonl');
+  } catch (_) {
+    return null;
+  }
+}
+
+void writeInboxPaths(List<String> paths) {
+  if (paths.isEmpty || !Platform.isWindows) return;
+  try {
+    _inboxFile()?.writeAsStringSync(
+        '${jsonEncode({'paths': paths})}\n',
+        mode: FileMode.append,
+        flush: true);
+  } catch (_) {
+    // Best effort: the pipe forwarding still applies.
+  }
+}
+
+void drainInbox() {
+  if (!Platform.isWindows) return;
+  try {
+    final inbox = _inboxFile();
+    if (inbox == null || !inbox.existsSync()) return;
+    final processing = File('${inbox.path}.$pid.processing');
+    inbox.renameSync(processing.path);
+    final lines = processing.readAsLinesSync();
+    processing.deleteSync();
+    final paths = <String>[];
+    for (final line in lines) {
+      try {
+        final decoded = jsonDecode(line);
+        if (decoded is Map && decoded['paths'] is List) {
+          paths.addAll([
+            for (final p in decoded['paths'] as List)
+              if (p is String &&
+                  FileSystemEntity.typeSync(p) !=
+                      FileSystemEntityType.notFound)
+                p,
+          ]);
+        }
+      } catch (_) {
+        // Skip a torn line.
+      }
+    }
+    emitInboundPaths(paths);
+  } catch (_) {
+    // Another drain won the rename, or the folder is unavailable.
+  }
+}
 
 /// Ask the running window to come to the front (a second launch with
 /// nothing to add, or the tray's Open item).
@@ -1212,8 +1321,8 @@ Future<void> setExplorerMenuRegistration(bool enabled) async {
 /// the exe while the app sits in the tray means.
 void handleInboundArgs(List<String> args, {bool raise = true}) {
   final parsed = parseInboundArgs(args);
-  if (parsed.urls.isNotEmpty) inboundUrls.add(parsed.urls);
-  if (parsed.paths.isNotEmpty) inboundPaths.add(parsed.paths);
+  emitInboundUrls(parsed.urls);
+  emitInboundPaths(parsed.paths);
   if (raise) inboundShow.add(null);
 }
 
@@ -1268,7 +1377,7 @@ class NaviApi {
 
   UploadResult _parseUpload(http.Response r) {
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     try {
       final decoded = jsonDecode(r.body);
@@ -1302,7 +1411,7 @@ class NaviApi {
       throw ApiException('Could not reach the server: $e');
     }
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     try {
       final decoded = jsonDecode(r.body);
@@ -1429,16 +1538,13 @@ class NaviApi {
     req.headers.addAll(_authHeaders);
     req.headers['Content-Type'] = 'multipart/form-data; boundary=$boundary';
     req.contentLength = total;
-    body().listen(
-      req.sink.add,
-      onError: (Object e, StackTrace st) {
-        req.sink.addError(e, st);
-      },
-      onDone: () {
-        req.sink.close();
-      },
-      cancelOnError: true,
-    );
+    // addStream applies backpressure (1.5.0): the old listen()
+    // buffered the whole file in memory as fast as the disk could
+    // read it, and the progress bar jumped straight to 100%.
+    unawaited(req.sink.addStream(body()).then((_) => req.sink.close(),
+        onError: (Object e, StackTrace st) {
+      req.sink.addError(e, st);
+    }));
 
     final http.Response r;
     try {
@@ -1458,6 +1564,11 @@ class NaviApi {
     bool lyrics = false,
     bool sort = false,
   }) async {
+    // Async job mode (1.5.0): a long link job outlives the tunnel's
+    // response window, so the server answers with a job id at once
+    // and the result is polled. An older server that does not know
+    // the flag simply runs the job synchronously and returns the
+    // result shape, which is handled below.
     final http.Response r;
     try {
       r = await http.post(
@@ -1472,10 +1583,66 @@ class NaviApi {
           'enrich': enrich,
           'lyrics': lyrics,
           'sort': sort,
+          'async': true,
         }),
       );
     } catch (e) {
       throw ApiException('Could not reach the server: $e');
+    }
+    if (r.statusCode < 200 || r.statusCode >= 300) {
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
+    }
+    Object? decoded;
+    try {
+      decoded = jsonDecode(r.body);
+    } catch (_) {
+      decoded = null;
+    }
+    if (decoded is Map && decoded['job_id'] != null) {
+      final jobId = decoded['job_id'].toString();
+      // Poll for up to an hour: a 50-track Spotify playlist is
+      // legitimately slow, and giving up early only invites a
+      // duplicate retry (the server record prevents it anyway).
+      for (var i = 0; i < 1200; i++) {
+        await Future<void>.delayed(const Duration(seconds: 3));
+        final http.Response s;
+        try {
+          s = await http
+              .get(_uri('/url/status?job_id=$jobId'),
+                  headers: _authHeaders)
+              .timeout(const Duration(seconds: 30));
+        } catch (_) {
+          continue; // transient: keep polling
+        }
+        if (s.statusCode == 404) {
+          throw const ApiException(
+              'The server restarted during that download. '
+              'Submit the link again.');
+        }
+        if (s.statusCode < 200 || s.statusCode >= 300) continue;
+        Object? body;
+        try {
+          body = jsonDecode(s.body);
+        } catch (_) {
+          continue;
+        }
+        if (body is Map && body['state'] == 'done') {
+          final result = body['result'];
+          if (result is Map<String, dynamic>) {
+            return UploadResult.fromJson(result);
+          }
+          throw const ApiException(
+              'The server answered with an unreadable reply.');
+        }
+        if (body is Map && body['state'] == 'error') {
+          throw ApiException(
+              (body['error'] ?? 'That link could not be fetched.')
+                  .toString());
+        }
+      }
+      throw const ApiException(
+          'That link is taking over an hour; check History later '
+          'before submitting it again.');
     }
     return _parseUpload(r);
   }
@@ -1491,7 +1658,7 @@ class NaviApi {
             body: jsonEncode({'filename': filename, 'size': size}))
         .timeout(const Duration(seconds: 30));
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     final decoded = jsonDecode(r.body);
     if (decoded is Map && decoded['upload_id'] != null) {
@@ -1512,7 +1679,7 @@ class NaviApi {
             headers: _authHeaders)
         .timeout(const Duration(seconds: 30));
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     final decoded = jsonDecode(r.body);
     if (decoded is Map) {
@@ -1536,7 +1703,7 @@ class NaviApi {
             body: bytes)
         .timeout(const Duration(minutes: 3));
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     final decoded = jsonDecode(r.body);
     if (decoded is Map) {
@@ -1639,9 +1806,17 @@ class NaviApi {
           received = 0;
           uploadId = null;
         }
-      } catch (_) {
-        uploadId = null;
-        received = 0;
+      } on ApiException catch (e) {
+        // Only a definitive 404 means the session is gone (1.5.0).
+        // Any other failure (network blip, server busy) keeps the
+        // session and fails this attempt, so the queue retry
+        // resumes instead of re-uploading into a duplicate.
+        if (e.statusCode == 404) {
+          uploadId = null;
+          received = 0;
+        } else {
+          rethrow;
+        }
       }
     }
     if (uploadId == null) {
@@ -1760,7 +1935,7 @@ class NaviApi {
             }))
         .timeout(const Duration(minutes: 5));
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     final decoded = jsonDecode(r.body);
     if (decoded is Map) {
@@ -1792,7 +1967,7 @@ class NaviApi {
       throw ApiException('Could not reach the server: $e');
     }
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     try {
       final decoded = jsonDecode(r.body);
@@ -1819,7 +1994,7 @@ class NaviApi {
       throw ApiException('Could not reach the server: $e');
     }
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     try {
       final decoded = jsonDecode(r.body);
@@ -1843,9 +2018,11 @@ class NaviApi {
   }
 
   /// Ask the server which of these files the library already has.
-  /// Results come back in request order.
+  /// Results come back in request order. A SHA-256, when the caller
+  /// computed one, lets the server answer from its saved-source
+  /// record instead of guessing from the filename (1.5.0).
   Future<List<DuplicateCheck>> checkDuplicates(
-      List<({String name, int size})> items) async {
+      List<({String name, int size, String? sha256})> items) async {
     final http.Response r;
     try {
       r = await http
@@ -1854,7 +2031,12 @@ class NaviApi {
             headers: {'Content-Type': 'application/json', ..._authHeaders},
             body: jsonEncode({
               'items': [
-                for (final i in items) {'name': i.name, 'size': i.size},
+                for (final i in items)
+                  {
+                    'name': i.name,
+                    'size': i.size,
+                    if (i.sha256 != null) 'sha256': i.sha256,
+                  },
               ],
             }),
           )
@@ -1863,7 +2045,7 @@ class NaviApi {
       throw ApiException('Could not reach the server: $e');
     }
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     try {
       final decoded = jsonDecode(r.body);
@@ -1900,7 +2082,7 @@ class NaviApi {
       throw ApiException('Could not reach the server: $e');
     }
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     try {
       final decoded = jsonDecode(r.body);
@@ -1929,7 +2111,7 @@ class NaviApi {
       throw ApiException('Could not reach the server: $e');
     }
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     return DuplicatesResult.fromJson(
         jsonDecode(r.body) as Map<String, dynamic>);
@@ -1952,7 +2134,7 @@ class NaviApi {
       throw ApiException('Could not reach the server: $e');
     }
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     final j = jsonDecode(r.body) as Map<String, dynamic>;
     return DeleteFilesResult(
@@ -2004,7 +2186,7 @@ class NaviApi {
       throw ApiException('Could not reach the server: $e');
     }
     if (r.statusCode < 200 || r.statusCode >= 300) {
-      throw ApiException(_serverMessage(r));
+      throw ApiException(_serverMessage(r), statusCode: r.statusCode);
     }
     try {
       final decoded = jsonDecode(r.body);
@@ -2055,6 +2237,10 @@ TextTheme _textTheme(Brightness brightness) {
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   if (Platform.isWindows) {
+    // Inbox first (1.5.0): if this launch turns out to be a second
+    // instance and the pipe forwarding loses the race, the running
+    // instance still finds the paths in the inbox file.
+    writeInboxPaths(parseInboundArgs(args).paths);
     // One running instance: a second launch (the Explorer verb, a
     // double-click while the app sits in the tray) forwards its
     // arguments to the instance already running and exits.
@@ -2093,6 +2279,11 @@ Future<void> _initShell(List<String> args) async {
     await windowManager.hide();
   }
   handleInboundArgs(args, raise: !parsed.minimized);
+  // Drain the inbox (this launch's paths, plus any a second
+  // launch left behind) and keep draining: Explorer multi-select
+  // bursts land here even when the pipe drops some (1.5.0).
+  drainInbox();
+  Timer.periodic(const Duration(seconds: 2), (_) => drainInbox());
 }
 
 class NaviUploadApp extends StatelessWidget {
@@ -2269,7 +2460,7 @@ class _HomeShellState extends State<HomeShell> {
       onDragDone: (details) {
         dragHover.value = false;
         final paths = [for (final f in details.files) f.path];
-        if (paths.isNotEmpty) inboundPaths.add(paths);
+        emitInboundPaths(paths);
       },
       child: Scaffold(
         body: Stack(
@@ -2406,6 +2597,13 @@ class QueueItem {
   UploadResult? result;
   // Failed upload attempts so far (one automatic retry is allowed).
   int attempts = 0;
+  // The duplicate check has covered this item (1.5.0: checks run
+  // in batches just before uploading, not once for the whole run).
+  bool dupChecked = false;
+  // Watch-folder bookkeeping (1.5.0): the seen-key to record once
+  // this item actually lands, so a failed upload is retried on a
+  // later scan instead of being forgotten.
+  String? watchKey;
   // The library holds a different file with this exact byte size.
   bool sizeNote = false;
   // Album art / lyrics sidecars found beside the song (0.6.0);
@@ -2860,7 +3058,8 @@ class _UploadPageState extends State<UploadPage> {
   // been identical across two polls — never mid-copy).
   Timer? _watchTimer;
   StreamSubscription<FileSystemEvent>? _watchSub;
-  final Map<String, int> _watchCandidates = {};
+  final Map<String, ({int size, int mtimeMs, DateTime since})>
+      _watchCandidates = {};
   bool _watchScanning = false;
 
   @override
@@ -2870,6 +3069,9 @@ class _UploadPageState extends State<UploadPage> {
     _inboundSub = inboundPaths.stream.listen((paths) {
       if (paths.isNotEmpty) unawaited(_addPaths(paths));
     });
+    for (final pending in takePendingInboundPaths()) {
+      unawaited(_addPaths(pending));
+    }
     _watchSignature =
         '${appState.watchFolderEnabled}|${appState.watchFolderPath}';
     appState.addListener(_onAppStateChanged);
@@ -2931,12 +3133,16 @@ class _UploadPageState extends State<UploadPage> {
     try {
       final dir = Directory(appState.watchFolderPath);
       if (!await dir.exists()) return;
-      final found = <({String path, int size, String key})>[];
-      await for (final entity
-          in dir.list(recursive: true, followLinks: false)) {
-        if (entity is! File) continue;
+      final found = <({String path, int size, int mtimeMs, String key})>[];
+      final sidecars = <String>[];
+      for (final entity in await _listFilesRecursive(dir.path)) {
         final name = _basename(entity.path);
         final ext = _extOf(name);
+        if (_imageExtensions.contains(ext) ||
+            _lyricsExtensions.contains(ext)) {
+          sidecars.add(entity.path);
+          continue;
+        }
         if (!(_queueable(name) ||
             ext == 'm3u' ||
             ext == 'm3u8' ||
@@ -2947,6 +3153,7 @@ class _UploadPageState extends State<UploadPage> {
         found.add((
           path: entity.path,
           size: stat.size,
+          mtimeMs: stat.modified.millisecondsSinceEpoch,
           key:
               '${entity.path}|${stat.size}|${stat.modified.millisecondsSinceEpoch}',
         ));
@@ -2962,20 +3169,64 @@ class _UploadPageState extends State<UploadPage> {
         return;
       }
       final ready = <String>[];
+      final readyKeys = <String, String>{};
       final seenNow = <String>{};
+      final now = DateTime.now();
       for (final f in found) {
         seenNow.add(f.path);
         if (appState.watchSeen.contains(f.key)) continue;
-        if (_watchCandidates[f.path] == f.size) {
+        // Already queued from an earlier scan: its watchKey marks
+        // it seen when it lands; do not queue it twice.
+        if (_queue.any((q) =>
+            q.watchKey == f.key &&
+            q.status != QueueStatus.error)) {
+          continue;
+        }
+        final candidate = _watchCandidates[f.path];
+        if (candidate != null &&
+            candidate.size == f.size &&
+            candidate.mtimeMs == f.mtimeMs &&
+            now.difference(candidate.since) >=
+                const Duration(seconds: 10)) {
+          // Stable in size AND modified time for 10+ seconds
+          // (1.5.0): a download that reserves its full size first
+          // used to upload as an all-zero song.
           ready.add(f.path);
-          await appState.markWatchSeen({f.key});
-        } else {
-          _watchCandidates[f.path] = f.size;
+          readyKeys[_normPathKey(f.path)] = f.key;
+          _watchCandidates.remove(f.path);
+        } else if (candidate == null ||
+            candidate.size != f.size ||
+            candidate.mtimeMs != f.mtimeMs) {
+          _watchCandidates[f.path] =
+              (size: f.size, mtimeMs: f.mtimeMs, since: now);
         }
       }
       _watchCandidates.removeWhere((path, _) => !seenNow.contains(path));
       if (ready.isNotEmpty && mounted) {
-        await _addPaths(ready);
+        // Covers and lyrics beside the ready songs ride along
+        // (1.5.0); _addPaths harvests them as sidecars.
+        final readyDirs = {for (final p in ready) _parentDir(p)};
+        final extras = [
+          for (final p in sidecars)
+            if (readyDirs.contains(_parentDir(p))) p,
+        ];
+        // NOT marked seen here (1.5.0): the queue item carries the
+        // key and records it only once the upload lands, so a
+        // server outage no longer loses files forever. Playlist
+        // and cue files are the exception: they are instructions,
+        // and leaving them unseen would rebuild the playlist on
+        // every poll.
+        await _addPaths([...ready, ...extras], watchKeys: readyKeys);
+        final instructionKeys = <String>{
+          for (final p in ready)
+            if (_extOf(_basename(p)) == 'm3u' ||
+                _extOf(_basename(p)) == 'm3u8' ||
+                _extOf(_basename(p)) == 'cue')
+              readyKeys[_normPathKey(p)]!,
+        };
+        if (instructionKeys.isNotEmpty) {
+          await appState.markWatchSeen(instructionKeys);
+        }
       }
     } catch (_) {
       // A vanished or unreadable watch folder just skips this poll.
@@ -3070,8 +3321,10 @@ class _UploadPageState extends State<UploadPage> {
       String? playlistArtist,
       int? playlistDuration,
       Map<String, String>? tagOverrides,
-      String? coverOverridePath}) {
+      String? coverOverridePath,
+      String? watchKey}) {
     _queue.add(QueueItem(name: name, path: path, size: size)
+      ..watchKey = watchKey
       ..coverPath = coverPath
       ..lyricsPath = lyricsPath
       ..cueText = cueText
@@ -3143,8 +3396,10 @@ class _UploadPageState extends State<UploadPage> {
   /// Serialised entry to _addPathsInner: adds can arrive from the
   /// picker, drops, Explorer, a second launch and the watch folder
   /// at the same time, and two runs must never interleave.
-  Future<void> _addPaths(List<String> paths) {
-    final run = _addsChain.then((_) => _addPathsInner(paths));
+  Future<void> _addPaths(List<String> paths,
+      {Map<String, String> watchKeys = const {}}) {
+    final run =
+        _addsChain.then((_) => _addPathsInner(paths, watchKeys: watchKeys));
     _addsChain = run.catchError((_) {});
     return run;
   }
@@ -3159,8 +3414,40 @@ class _UploadPageState extends State<UploadPage> {
   /// goes with that song. Files already queued aren't added twice.
   /// 1.4.0: a .cue beside a song marks it for server-side splitting,
   /// and an .m3u expands to its files, tagged with their playlist.
-  Future<void> _addPathsInner(List<String> paths) async {
-    final seen = _queue.map((q) => q.path).toSet();
+  /// Path identity for duplicate detection (1.5.0): folder listings
+  /// give backslash paths, .m3u entries resolve to forward slashes,
+  /// and Windows is case-insensitive — comparing raw strings queued
+  /// every song in a folder-with-playlist twice.
+  String _normPathKey(String p) =>
+      p.replaceAll('/', '\\').toLowerCase();
+
+  /// Recursive listing that tolerates unreadable subfolders
+  /// (1.5.0): one locked directory used to end the whole listing
+  /// silently, dropping every file after it.
+  Future<List<File>> _listFilesRecursive(String dirPath) async {
+    final out = <File>[];
+    final stack = <String>[dirPath];
+    while (stack.isNotEmpty) {
+      final current = stack.removeLast();
+      try {
+        await for (final entity in Directory(current).list(
+            recursive: false, followLinks: false)) {
+          if (entity is File) {
+            out.add(entity);
+          } else if (entity is Directory) {
+            stack.add(entity.path);
+          }
+        }
+      } catch (_) {
+        // Unreadable folder: skip it, keep the rest.
+      }
+    }
+    return out;
+  }
+
+  Future<void> _addPathsInner(List<String> paths,
+      {Map<String, String> watchKeys = const {}}) async {
+    final seen = _queue.map((q) => _normPathKey(q.path)).toSet();
     final songs = <String>[];
     final imagesByDir = <String, List<String>>{};
     final lyricsByKey = <String, List<String>>{};
@@ -3190,13 +3477,8 @@ class _UploadPageState extends State<UploadPage> {
       final type = FileSystemEntity.typeSync(path);
       if (type == FileSystemEntityType.directory) {
         final before = songs.length;
-        try {
-          await for (final entity
-              in Directory(path).list(recursive: true, followLinks: false)) {
-            if (entity is File) harvest(entity.path);
-          }
-        } catch (_) {
-          // An unreadable folder counts as an empty one below.
+        for (final entity in await _listFilesRecursive(path)) {
+          harvest(entity.path);
         }
         if (songs.length == before) emptyFolders++;
       } else if (type == FileSystemEntityType.file) {
@@ -3228,7 +3510,7 @@ class _UploadPageState extends State<UploadPage> {
 
     final found = <_PendingAdd>[];
     for (final p in songs) {
-      if (!seen.add(p)) continue;
+      if (!seen.add(_normPathKey(p))) continue;
       String? cover;
       String? lyr;
       if (_extOf(_basename(p)) != 'zip') {
@@ -3259,7 +3541,30 @@ class _UploadPageState extends State<UploadPage> {
           playlistUrls.add(entry.ref);
           continue;
         }
-        if (!seen.add(entry.ref)) continue;
+        if (!seen.add(_normPathKey(entry.ref))) {
+          // Already queued (the folder listing beat the playlist
+          // to it): attach the playlist membership instead of
+          // dropping it, or the playlist never gets built (1.5.0).
+          final key = _normPathKey(entry.ref);
+          for (final item in found) {
+            if (_normPathKey(item.path) == key &&
+                item.playlistName == null) {
+              item.playlistName = parsed.name;
+              item.playlistTitle = entry.title;
+              item.playlistArtist = entry.artist;
+              item.playlistDuration = entry.durationSeconds;
+            }
+          }
+          for (final q in _queue) {
+            if (_normPathKey(q.path) == key && q.playlistName == null) {
+              q.playlistName = parsed.name;
+              q.playlistTitle = entry.title;
+              q.playlistArtist = entry.artist;
+              q.playlistDuration = entry.durationSeconds;
+            }
+          }
+          continue;
+        }
         if (!File(entry.ref).existsSync()) {
           playlistMissing++;
           continue;
@@ -3271,7 +3576,7 @@ class _UploadPageState extends State<UploadPage> {
           ..playlistDuration = entry.durationSeconds);
       }
     }
-    if (playlistUrls.isNotEmpty) inboundUrls.add(playlistUrls);
+    emitInboundUrls(playlistUrls);
 
     // Cue sheets (1.4.0): a .cue sharing a song's name marks that
     // song as a single-file album the server will split. A lone cue
@@ -3318,7 +3623,8 @@ class _UploadPageState extends State<UploadPage> {
               playlistArtist: item.playlistArtist,
               playlistDuration: item.playlistDuration,
               tagOverrides: item.tagOverrides,
-              coverOverridePath: item.coverOverridePath);
+              coverOverridePath: item.coverOverridePath,
+              watchKey: watchKeys[_normPathKey(item.path)]);
         }
       });
     }
@@ -3470,36 +3776,79 @@ class _UploadPageState extends State<UploadPage> {
   /// Start (or restart) the queue run: duplicate-check everything
   /// waiting, upload sequentially, then give each failure one
   /// automatic second chance.
+  /// Duplicate-check queued items in batches of 200, just before
+  /// they upload (1.5.0): the old once-per-run check silently
+  /// covered only the server's first 200 answers, and files added
+  /// mid-run were never checked at all. Files up to 64 MB are
+  /// hashed so the server can answer from its saved-source record.
+  Future<void> _checkQueuedDuplicates() async {
+    if (!appState.skipDuplicates) return;
+    final waiting = _queue
+        .where((q) => q.status == QueueStatus.queued && !q.dupChecked)
+        .toList();
+    for (var start = 0; start < waiting.length; start += 200) {
+      final batch = waiting.sublist(
+          start,
+          start + 200 > waiting.length ? waiting.length : start + 200);
+      try {
+        final items = <({String name, int size, String? sha256})>[];
+        for (final q in batch) {
+          String? sha;
+          if (q.size > 0 && q.size <= 64 * 1024 * 1024) {
+            try {
+              final digest =
+                  await crypto.sha256.bind(File(q.path).openRead()).first;
+              sha = digest.bytes
+                  .map((b) => b.toRadixString(16).padLeft(2, '0'))
+                  .join();
+            } catch (_) {
+              sha = null;
+            }
+          }
+          items.add((name: q.name, size: q.size, sha256: sha));
+        }
+        final checks = await appState.api.checkDuplicates(items);
+        if (!mounted) return;
+        setState(() {
+          for (var i = 0; i < batch.length && i < checks.length; i++) {
+            batch[i].dupChecked = true;
+            if (checks[i].exists) {
+              batch[i].status = QueueStatus.skipped;
+              _markWatchSeenFor(batch[i]);
+            } else if (checks[i].sameSize) {
+              batch[i].sizeNote = true;
+            }
+          }
+        });
+      } catch (_) {
+        // A failed duplicate check must never block uploads; mark
+        // the batch checked so a dead server is not hammered.
+        for (final q in batch) {
+          q.dupChecked = true;
+        }
+      }
+    }
+  }
+
+  void _markWatchSeenFor(QueueItem item) {
+    final key = item.watchKey;
+    if (key != null) {
+      item.watchKey = null;
+      unawaited(appState.markWatchSeen({key}));
+    }
+  }
+
   Future<void> _runQueue() async {
     if (_processing) return;
     _processing = true;
     _paused = false;
     if (mounted) setState(() {});
     try {
-      if (appState.skipDuplicates) {
-        final waiting =
-            _queue.where((q) => q.status == QueueStatus.queued).toList();
-        if (waiting.isNotEmpty) {
-          try {
-            final checks = await appState.api.checkDuplicates([
-              for (final q in waiting) (name: q.name, size: q.size),
-            ]);
-            if (mounted) {
-              setState(() {
-                for (var i = 0; i < waiting.length && i < checks.length; i++) {
-                  if (checks[i].exists) {
-                    waiting[i].status = QueueStatus.skipped;
-                  } else if (checks[i].sameSize) {
-                    waiting[i].sizeNote = true;
-                  }
-                }
-              });
-            }
-          } catch (_) {
-            // A failed duplicate check must never block uploads.
-          }
-        }
-      }
+      // Re-check the server's features before each run (1.5.0):
+      // they used to be read once at launch, so starting the app
+      // before the network was up disabled chunked uploads and
+      // cue splitting for the whole session.
+      unawaited(appState.testConnection());
       await _drainQueue();
       final failed = _queue
           .where((q) => q.status == QueueStatus.error && q.attempts <= 1)
@@ -3522,6 +3871,12 @@ class _UploadPageState extends State<UploadPage> {
       if (mounted) setState(() {});
       unawaited(_loadStats());
       _reportRunFinished();
+      // Files added while playlists were being built used to stay
+      // "Waiting" forever (1.5.0): their _runQueue call bounced
+      // off _processing. Restart if anything is still queued.
+      if (_queue.any((q) => q.status == QueueStatus.queued)) {
+        unawaited(_runQueue());
+      }
     }
   }
 
@@ -3571,14 +3926,31 @@ class _UploadPageState extends State<UploadPage> {
     }
     for (final entry in byName.entries) {
       final items = entry.value;
-      final done =
-          items.where((q) => q.status == QueueStatus.done).toList();
+      // Done AND skipped (already in the library) songs belong in
+      // the playlist (1.5.0): sending only newly uploaded songs
+      // replaced the whole Navidrome playlist with that subset.
+      final landed = items
+          .where((q) =>
+              q.status == QueueStatus.done ||
+              q.status == QueueStatus.skipped)
+          .toList();
+      final failed =
+          items.where((q) => q.status == QueueStatus.error).length;
+      if (failed > 0) {
+        // Never replace a playlist with a partial list. Tags stay
+        // on the items so a retry rebuilds it whole.
+        if (mounted) {
+          _snack('Playlist "${entry.key}" was not updated: '
+              '$failed file(s) failed to upload.');
+        }
+        continue;
+      }
       for (final q in items) {
         q.playlistName = null;
       }
-      if (done.isEmpty) continue;
+      if (landed.isEmpty) continue;
       final songs = <({String title, String artist, int? duration})>[
-        for (final q in done)
+        for (final q in landed)
           (
             title: q.playlistTitle ??
                 q.result?.matchedTitle ??
@@ -3653,6 +4025,8 @@ class _UploadPageState extends State<UploadPage> {
         await Future<void>.delayed(const Duration(milliseconds: 200));
         if (!mounted) return;
       }
+      await _checkQueuedDuplicates();
+      if (!mounted) return;
       QueueItem? next;
       for (final q in _queue) {
         if (q.status == QueueStatus.queued) {
@@ -3674,7 +4048,10 @@ class _UploadPageState extends State<UploadPage> {
         // files should (they resume instead of restarting), and a
         // file with tag-fixer edits should (its overrides and any
         // sidecars ride the complete call as base64). Sidecars too
-        // big for that stay on the classic multipart path.
+        // big for that stay on the classic multipart path — except
+        // cue albums (1.5.0): an oversize cover is dropped rather
+        // than uploading the album unsplit, and a server without
+        // cue support fails the item instead of saving it whole.
         final coverSource = item.coverOverridePath ?? item.coverPath;
         String? coverB64;
         String? lyricsB64;
@@ -3685,11 +4062,18 @@ class _UploadPageState extends State<UploadPage> {
           sidecarsFit = (coverSource == null || coverB64 != null) &&
               (item.lyricsPath == null || lyricsB64 != null);
         }
+        if (item.cueText != null &&
+            !(appState.serverChunked && appState.serverCue)) {
+          throw const ApiException(
+              'The server does not offer cue splitting right now; '
+              'the album was not uploaded unsplit. Check the '
+              'connection in Settings and retry.');
+        }
         final useChunked = appState.serverChunked &&
-            sidecarsFit &&
-            (item.cueText != null
-                ? appState.serverCue
-                : item.size >= 4 * 1024 * 1024 || item.tagOverrides != null);
+            (item.cueText != null ||
+                (sidecarsFit &&
+                    (item.size >= 4 * 1024 * 1024 ||
+                        item.tagOverrides != null)));
         final res = useChunked
             ? await appState.api.uploadFileChunked(
                 File(item.path),
@@ -3732,6 +4116,7 @@ class _UploadPageState extends State<UploadPage> {
             item.result = res;
           });
         }
+        _markWatchSeenFor(item);
         appState.addHistory(HistoryItem(
           name: res.savedAs.isNotEmpty ? res.savedAs : item.name,
           source: 'File',
@@ -4087,6 +4472,10 @@ class _UrlPageState extends State<UrlPage> {
   final TextEditingController _urlCtrl = TextEditingController();
   final List<UrlItem> _items = [];
   bool _busy = false;
+  // Link batches queue behind the running one (1.5.0): links
+  // arriving mid-batch (an .m3u hand-over, a second launch) used
+  // to be dropped silently.
+  Future<void> _linksChain = Future<void>.value();
   StreamSubscription<List<String>>? _inboundSub;
 
   @override
@@ -4101,6 +4490,9 @@ class _UrlPageState extends State<UrlPage> {
     _inboundSub = inboundUrls.stream.listen((links) {
       if (links.isNotEmpty) unawaited(_submitLinks(links));
     });
+    for (final pending in takePendingInboundUrls()) {
+      unawaited(_submitLinks(pending));
+    }
   }
 
   @override
@@ -4150,8 +4542,15 @@ class _UrlPageState extends State<UrlPage> {
   /// Run a batch of links through the server-fetch flow, appending
   /// them to the results list (the paste box starts a fresh list;
   /// handed-over links join the one already there).
-  Future<void> _submitLinks(List<String> links) async {
-    if (_busy || links.isEmpty) return;
+  Future<void> _submitLinks(List<String> links) {
+    if (links.isEmpty) return Future<void>.value();
+    final run = _linksChain.then((_) => _submitLinksInner(links));
+    _linksChain = run.catchError((_) {});
+    return run;
+  }
+
+  Future<void> _submitLinksInner(List<String> links) async {
+    if (!mounted) return;
     final batch = [for (final l in links) UrlItem(l)];
     setState(() {
       _busy = true;
@@ -4731,6 +5130,10 @@ class _SettingsPageState extends State<SettingsPage> {
       if (field('premiumize_key').isNotEmpty) {
         await appState.setPremiumizeKey(field('premiumize_key'));
       }
+      // Force the fields to re-read state (1.5.0): _syncFromState
+      // normally runs once, so imported values never showed and
+      // Save wrote the stale field contents back over them.
+      _synced = false;
       await _syncFromState();
       setState(() => _backupNote =
           'Keys imported — use Test connection to confirm.');

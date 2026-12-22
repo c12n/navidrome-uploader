@@ -79,7 +79,7 @@ LIB = os.path.join(TMP, "music")
 DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN="test-token-123",
     TORBOX_API_KEY="", PREMIUMIZE_API_KEY="",  # server has NO keys of its own
     TORBOX_API_BASE=f"http://127.0.0.1:{PORT}/v1/api",

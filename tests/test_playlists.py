@@ -60,7 +60,7 @@ class ND(BaseHTTPRequestHandler):
             return self._json({"subsonic-response": {
                 "status": "ok", "playlists": {"playlist": entries}}})
         if parsed.path.startswith("/rest/createPlaylist.view"):
-            CAPTURED["name"] = (qs.get("playlistName") or [""])[0]
+            CAPTURED["name"] = (qs.get("name") or [""])[0]
             CAPTURED["playlist_id"] = (qs.get("playlistId") or [""])[0]
             CAPTURED["song_ids"] = qs.get("songId") or []
             pid = CAPTURED["playlist_id"] or "pl-1"
@@ -84,7 +84,7 @@ DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
 TOK = "test" + "-token-" + "123"
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN=TOK,
     NAVIDROME_URL=f"http://127.0.0.1:{PORT}",
     NAVIDROME_USER="soup", NAVIDROME_PASSWORD="pw",

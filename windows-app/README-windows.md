@@ -9,6 +9,27 @@ server as the iOS app: server address + upload token live in
 Settings, with a one-tap connection test against the server's
 `/health` endpoint.
 
+## What's new in 1.5.0 (Windows and server)
+
+A bug-fix release from a full code audit. Highlights:
+
+- Uploads no longer stop after 8 chunked files in 24 hours, and
+  a retry after a lost reply returns the stored result instead
+  of creating a duplicate.
+- Duplicate detection keeps non-English titles distinct, never
+  groups a live version with the studio cut, and checks every
+  queued file (batched, with content hashes).
+- Playlists actually create in Navidrome, include songs that
+  were already in the library, and are never replaced by a
+  partial list when some files failed.
+- The watch folder marks files seen only after they land, waits
+  for size and modified time to settle, and brings cover and
+  lyrics sidecars along.
+- CUE albums always split (an oversize cover is dropped rather
+  than uploading the album whole), link jobs run as server jobs
+  the app polls, and Explorer multi-select hands files over
+  through an inbox file so bursts cannot lose songs.
+
 ## What's new in 1.4.0 (Windows only)
 
 - **Resumable uploads**: files of 4 MB and up upload in chunks the

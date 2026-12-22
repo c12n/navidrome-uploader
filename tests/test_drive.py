@@ -58,7 +58,7 @@ DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
 BASE = f"http://127.0.0.1:{PORT}"
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN="test-token-123",
     DRIVE_DOWNLOAD_BASE=BASE, SPOTIFY_EMBED_BASE=BASE,
     NAVIDROME_URL="", NAVIDROME_USER="", NAVIDROME_PASSWORD="",

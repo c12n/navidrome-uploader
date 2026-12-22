@@ -83,7 +83,7 @@ LIB = os.path.join(TMP, "music")
 DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN="test-token-123",
     TORBOX_API_KEY="stub-key", TORBOX_API_BASE=f"http://127.0.0.1:{PORT}/v1/api",
     NAVIDROME_URL="", NAVIDROME_USER="", NAVIDROME_PASSWORD="",

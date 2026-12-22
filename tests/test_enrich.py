@@ -91,7 +91,7 @@ DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
 BASE = f"http://127.0.0.1:{PORT}"
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN="test-token-123",
     NAVIDROME_URL="", NAVIDROME_USER="", NAVIDROME_PASSWORD="",
     TORBOX_API_KEY="", PREMIUMIZE_API_KEY="",
@@ -121,10 +121,18 @@ def check(name, cond, extra=""):
         failures.append(name)
 
 
+_upload_counter = [0]
+
+
 def upload(name, data):
-    with open(FIXTURE, "rb") as fh:
-        return client.post("/upload", headers=H,
-                           files={"file": (name, fh, "audio/mpeg")}, data=data)
+    # Distinct bytes per scenario: identical bytes are (correctly,
+    # since 1.5.0) answered from the saved-source record.
+    _upload_counter[0] += 1
+    import io
+    payload = open(FIXTURE, "rb").read() + bytes([_upload_counter[0]]) * 64
+    return client.post("/upload", headers=H,
+                       files={"file": (name, io.BytesIO(payload),
+                                       "audio/mpeg")}, data=data)
 
 
 # A: iTunes match -> tags + cover + lyrics embedded

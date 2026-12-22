@@ -17,7 +17,7 @@ DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
 TOK = "test" + "-token-" + "123"
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN=TOK,
     NAVIDROME_URL="", NAVIDROME_USER="", NAVIDROME_PASSWORD="",
     TORBOX_API_KEY="", PREMIUMIZE_API_KEY="")
@@ -96,13 +96,13 @@ check("replacement cover embedded", "APIC:" in tags
 check("bundled lyrics embedded",
       any(k.startswith("USLT") for k in tags.keys()), str(tags.keys()))
 
-# --- no overrides: nothing changes ---------------------------------------
+# --- same bytes again: stored result, no duplicate (1.5.0) --------------
 r = client.post(
     "/upload", headers=H,
     files={"file": ("plain.mp3", io.BytesIO(SONG), "audio/mpeg")},
     data={"enrich": "false", "lyrics": "false", "sort": "false"})
-check("plain upload unaffected", r.status_code == 200
-      and "tag_overrides" not in r.json(), r.text)
+check("plain re-upload returns stored result", r.status_code == 200
+      and r.json().get("already_saved") is True, r.text)
 
 print()
 if failures:

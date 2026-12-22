@@ -50,15 +50,18 @@ import asyncio
 import difflib
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import zipfile
 
@@ -92,7 +95,60 @@ DRIVE_DOWNLOAD_BASE = os.environ.get(
     "DRIVE_DOWNLOAD_BASE",
     "https://drive.usercontent.google.com").rstrip("/")
 
-app = FastAPI(title="Navidrome Uploader", version="1.0.0")
+# No public API docs: this service is personal and internet-facing,
+# so /docs, /redoc and /openapi.json stay off entirely (1.5.0).
+app = FastAPI(title="Navidrome Uploader", version="1.5.0",
+              docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class _GateMiddleware:
+    """Token + size gate that runs BEFORE the request body is read
+    (1.5.0). FastAPI spools a multipart upload to disk before the
+    handler runs, so a handler-side token check came after an
+    unauthenticated caller had already filled the disk. Everything
+    except GET/HEAD /health needs the token here; a declared
+    Content-Length past the upload cap (plus sidecar slack) is
+    refused before a single body byte is consumed."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        method = (scope.get("method") or "").upper()
+        if path == "/health" and method in ("GET", "HEAD"):
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers") or []}
+        token = headers.get("x-upload-token") or ""
+        if not UPLOAD_TOKEN:
+            await self._reject(send, 500,
+                               "Server has no UPLOAD_TOKEN configured")
+            return
+        if not token or not secrets.compare_digest(token, UPLOAD_TOKEN):
+            await self._reject(send, 401, "Bad or missing upload token")
+            return
+        declared = headers.get("content-length") or ""
+        if declared.isdigit() and int(declared) > MAX_BYTES + 16 * 1024 * 1024:
+            await self._reject(send, 413, "File too large")
+            return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _reject(send, status: int, message: str) -> None:
+        body = json.dumps({"error": message}).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"),
+                                (b"content-length",
+                                 str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(_GateMiddleware)
 
 
 def require_token(token: str | None) -> None:
@@ -103,18 +159,28 @@ def require_token(token: str | None) -> None:
 
 
 def sanitize_filename(name: str) -> str:
-    # Take only the final path component, whatever the client sent.
-    name = os.path.basename(urllib.parse.unquote(name or "")).strip()
-    # No leading dots (hidden files / traversal remnants), no control chars.
-    name = name.lstrip(".")
+    # Slashes become underscores BEFORE any basename step, so a name
+    # built from tags ("AC/DC - One.mp3") keeps its artist instead of
+    # being cut at the slash, and traversal remnants ("../../x")
+    # flatten into harmless text (1.5.0).
+    name = urllib.parse.unquote(name or "").strip()
     name = re.sub(r"[\x00-\x1f\x7f/\\]", "_", name)
     name = re.sub(r"\s+", " ", name).strip()
+    # No leading/trailing dots or spaces: hidden files, and "." /
+    # ".." path components from tag values like ". .", never survive.
+    name = name.strip(" .")
     if not name:
         name = "upload"
     stem, dot, ext = name.rpartition(".")
     if not stem:
         stem, ext = name, ""
-    stem = stem[:120].strip() or "upload"
+    stem = stem.strip(" .") or "upload"
+    # Cap by UTF-8 bytes, not characters: filesystems limit bytes,
+    # and a 90-character Japanese stem is 270 bytes (1.5.0).
+    encoded = stem.encode("utf-8", "ignore")
+    if len(encoded) > 200:
+        stem = encoded[:200].decode("utf-8", "ignore").strip(" .") \
+            or "upload"
     ext = ("." + ext.lower()) if dot else ""
     return stem + ext
 
@@ -140,6 +206,14 @@ def _clean_error(text: str, fallback: str = "unknown error") -> str:
 
 def unique_path(filename: str, subdir: str = "") -> str:
     folder = os.path.join(LIBRARY_DIR, subdir) if subdir else LIBRARY_DIR
+    # Containment (1.5.0): whatever the tags said, the destination
+    # folder must resolve inside the library. A subdir that escapes
+    # (dot components, a symlinked artist folder) falls back to the
+    # library root instead of writing outside it.
+    base = os.path.realpath(LIBRARY_DIR)
+    folder = os.path.realpath(folder)
+    if folder != base and not folder.startswith(base + os.sep):
+        folder = base
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, filename)
     if not os.path.exists(path):
@@ -190,6 +264,62 @@ def record(entry: dict) -> None:
         pass
 
 
+_save_lock = threading.Lock()
+
+
+def _atomic_move(tmp_path: str, dest: str) -> None:
+    """Move tmp_path onto dest atomically (1.5.0). /data and /music
+    are different disks in the real deployment, so a plain move
+    copies straight to the final filename: a full disk or a restart
+    mid-copy left a truncated song in the library under its real
+    name. Copy to a .part sibling in the destination folder, fsync,
+    then rename — the library only ever sees whole files."""
+    folder = os.path.dirname(dest)
+    part = os.path.join(
+        folder, f".naviupload-{secrets.token_hex(6)}.part")
+    try:
+        try:
+            os.rename(tmp_path, part)
+        except OSError:
+            # Cross-device: copy, then remove the source.
+            with open(tmp_path, "rb") as src, open(part, "wb") as out:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.unlink(tmp_path)
+        os.rename(part, dest)
+    except BaseException:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        raise
+    try:  # best-effort directory fsync so the rename itself is durable
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _sweep_part_files() -> None:
+    """Remove .naviupload-*.part leftovers from a crashed save."""
+    for root, _dirs, files in os.walk(LIBRARY_DIR):
+        for name in files:
+            if name.startswith(".naviupload-") and name.endswith(".part"):
+                try:
+                    os.unlink(os.path.join(root, name))
+                except OSError:
+                    pass
+
+
+@app.on_event("startup")
+async def _startup_sweeps() -> None:
+    await asyncio.to_thread(_sweep_part_files)
+
+
 async def finish_save(tmp_path: str, filename: str, source: str,
                       subdir: str = "", scan: bool = True) -> dict:
     if os.path.splitext(filename)[1].lower() not in AUDIO_EXTS:
@@ -199,8 +329,11 @@ async def finish_save(tmp_path: str, filename: str, source: str,
     if size == 0:
         os.unlink(tmp_path)
         raise HTTPException(400, "Downloaded / uploaded file is empty")
-    dest = unique_path(sanitize_filename(filename), subdir)
-    shutil.move(tmp_path, dest)
+    # Name reservation + rename under one lock: two concurrent saves
+    # of the same filename must not both claim the same destination.
+    with _save_lock:
+        dest = unique_path(sanitize_filename(filename), subdir)
+        _atomic_move(tmp_path, dest)
     # Uploaded temp files are created 0600 (tempfile.mkstemp), and a
     # moved file keeps those permissions — Navidrome runs as a
     # different user and silently skips songs it cannot read, so an
@@ -219,6 +352,10 @@ async def finish_save(tmp_path: str, filename: str, source: str,
         "source": source, "scan_triggered": scan_triggered,
         "at": int(time.time()),
         "folder": subdir,
+        # Actual library-relative path (the folder may have fallen
+        # back to the root on containment): batch rollback and tag
+        # overrides address the file through this, not the request.
+        "rel_path": os.path.relpath(dest, os.path.realpath(LIBRARY_DIR)),
     }
     record(entry)
     return entry
@@ -247,6 +384,7 @@ async def health() -> dict:
         "features": {
             "chunked_uploads": True,
             "cue_split": True,
+            "url_jobs": True,
             "playlists": bool(NAVIDROME_URL and NAVIDROME_USER
                               and NAVIDROME_PASSWORD),
         },
@@ -262,8 +400,14 @@ async def recent(x_upload_token: str | None = Header(default=None)) -> dict:
         with open(os.path.join(DATA_DIR, "uploads.jsonl")) as fh:
             for line in fh:
                 line = line.strip()
-                if line:
+                if not line:
+                    continue
+                try:
                     items.append(json.loads(line))
+                except Exception:
+                    # One torn line (crash mid-append) must not break
+                    # the whole endpoint (1.5.0).
+                    continue
     except OSError:
         pass
     return {"uploads": items[-20:][::-1]}
@@ -282,17 +426,26 @@ def _unzip_album(zip_path: str, workdir: str) -> list:
     the track's filename are bundled with that track, so the album's
     own assets tag its songs."""
     zdir = tempfile.mkdtemp(dir=workdir)
-    with zipfile.ZipFile(zip_path) as zf:
-        total = sum(max(info.file_size, 0) for info in zf.infolist())
-        if total > MAX_BYTES:
-            raise HTTPException(413, "ZIP contents too large")
-        zf.extractall(zdir)
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            total = sum(max(info.file_size, 0) for info in zf.infolist())
+            if total > MAX_BYTES:
+                raise HTTPException(413, "ZIP contents too large")
+            zf.extractall(zdir)
+    except zipfile.BadZipFile:
+        raise HTTPException(400, "That ZIP file could not be opened")
     covers: dict = {}
     lyrics_map: dict = {}
     tracks: list = []
     for root, _dirs, names in os.walk(zdir):
+        # Mac-made ZIPs carry __MACOSX resource-fork junk (._Song.mp3)
+        # that is not music (1.5.0).
+        if "__MACOSX" in root.split(os.sep):
+            continue
         images, lyr = [], []
         for n in sorted(names):
+            if n.startswith("."):
+                continue
             ext = os.path.splitext(n)[1].lower()
             p = os.path.join(root, n)
             if ext in IMAGE_EXTS:
@@ -307,10 +460,13 @@ def _unzip_album(zip_path: str, workdir: str) -> list:
                  if os.path.splitext(n)[0].lower() in COVER_NAMES),
                 images[0][1])
             try:
-                with open(best, "rb") as fh:
-                    data = fh.read(6_000_000)
-                if data:
-                    covers[root] = data
+                # A cover past the embed cap is skipped whole, never
+                # truncated into a corrupt image (1.5.0).
+                if os.path.getsize(best) <= 6_000_000:
+                    with open(best, "rb") as fh:
+                        data = fh.read()
+                    if data:
+                        covers[root] = data
             except OSError:
                 pass
         for n, p, ext in lyr:
@@ -411,6 +567,27 @@ async def upload(
     except HTTPException:
         os.unlink(tmp)
         raise
+    # Tag overrides from the app's editor (1.4.0): a JSON object of
+    # title/artist/album/year/track.
+    parsed_overrides = None
+    if tag_overrides:
+        try:
+            parsed = json.loads(tag_overrides)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and parsed:
+            parsed_overrides = parsed
+    # Idempotency (1.5.0): the same bytes dropped again (lost
+    # reply, app retry) return the stored result, not duplicates.
+    # Fresh tag edits still land on the saved copy.
+    source_key = "sha256:" + await asyncio.to_thread(_sha256_file, tmp)
+    stored = saved_lookup(source_key)
+    if stored is not None:
+        os.unlink(tmp)
+        if parsed_overrides:
+            stored = await _apply_tag_overrides(
+                stored, parsed_overrides, None)
+        return stored
     if suffix.lower() == ".zip":
         # An uploaded album ZIP (0.6.0): unzip it, take the songs
         # out, and tag each with the album art / lyrics bundled
@@ -422,38 +599,34 @@ async def upload(
             if not tracks:
                 raise HTTPException(
                     400, "That ZIP contains no audio files we can add")
-            saved = []
-            for t in tracks:
-                saved.append(await save_processed(
-                    t["local"], t["fname"], "file",
-                    _flag(enrich), _flag(lyrics), _flag(sort),
-                    bundled_cover=t["cover"], bundled_lyrics=t["lyrics"]))
+            saved = await save_batch([{
+                "local": t["local"], "fname": t["fname"], "source": "file",
+                "want_meta": _flag(enrich), "want_lyrics": _flag(lyrics),
+                "sort": _flag(sort), "bundled_cover": t["cover"],
+                "bundled_lyrics": t["lyrics"]} for t in tracks])
             first = saved[0]
             first["via"] = "zip"
             if len(saved) > 1:
                 first["also_saved"] = len(saved) - 1
                 first["files"] = [s["saved_as"] for s in saved]
+            first["rel_paths"] = _result_rel_paths(saved)
+            saved_store(source_key, first, _result_rel_paths(saved))
             return first
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
             if os.path.exists(tmp):
                 os.unlink(tmp)
     bundled_cover, bundled_lyrics = await _read_bundled(cover, lyrics_file)
+    # Overrides ride into save_processed so they land after
+    # enrichment (they win) and before folder sorting (1.5.0). The
+    # cover, when the editor changed it, already rode along as the
+    # bundled cover above.
     result = await save_processed(tmp, file.filename or "upload", "file",
                                   _flag(enrich), _flag(lyrics), _flag(sort),
                                   bundled_cover=bundled_cover,
-                                  bundled_lyrics=bundled_lyrics)
-    # Tag overrides from the app's editor (1.4.0): a JSON object of
-    # title/artist/album/year/track, applied after enrichment so
-    # they win. The cover, when the editor changed it, already rode
-    # along as the bundled cover above.
-    if tag_overrides:
-        try:
-            parsed = json.loads(tag_overrides)
-        except Exception:
-            parsed = None
-        if isinstance(parsed, dict) and parsed:
-            result = await _apply_tag_overrides(result, parsed, None)
+                                  bundled_lyrics=bundled_lyrics,
+                                  tag_overrides=parsed_overrides)
+    saved_store(source_key, result, _result_rel_paths([result]))
     return result
 
 
@@ -594,6 +767,20 @@ def _cover_mime(data: bytes) -> str:
     return "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
 
 
+def _track_pair(value) -> tuple[int, int]:
+    """'3/12' (the tag editor's own example format) or 3 -> (3, 12)
+    / (3, 0). Unparseable values give (0, 0) instead of raising and
+    discarding every other edit in the same write (1.5.0)."""
+    try:
+        text = str(value).strip()
+        if "/" in text:
+            num, _sep, total = text.partition("/")
+            return int(num), int(total or 0)
+        return int(float(text)), 0
+    except Exception:
+        return 0, 0
+
+
 def write_tags(path: str, meta: dict | None, cover: bytes | None,
                lyrics: str | None) -> bool:
     """Embed tags / cover art / lyrics into the audio file itself."""
@@ -643,7 +830,9 @@ def write_tags(path: str, meta: dict | None, cover: bytes | None,
                 if meta.get("year"):
                     audio["\xa9day"] = [str(meta["year"])]
                 if meta.get("track"):
-                    audio["trkn"] = [(int(meta["track"]), 0)]
+                    num, total = _track_pair(meta["track"])
+                    if num:
+                        audio["trkn"] = [(num, total)]
             if cover:
                 fmt = (MP4Cover.FORMAT_PNG
                        if _cover_mime(cover) == "image/png"
@@ -687,6 +876,61 @@ def write_tags(path: str, meta: dict | None, cover: bytes | None,
                     audio["LYRICS"] = [lyrics]
                 audio.save()
                 return True
+        if ext == ".wav":
+            # WAV carries an ID3 chunk (1.5.0: edits used to be
+            # silently ignored for .wav/.wma).
+            from mutagen.wave import WAVE
+            audio = WAVE(path)
+            if audio.tags is None:
+                audio.add_tags()
+            tags = audio.tags
+            if meta:
+                for frame, key in (("TIT2", "title"), ("TPE1", "artist"),
+                                   ("TALB", "album")):
+                    if meta.get(key):
+                        tags.delall(frame)
+                        tags.add({"TIT2": TIT2, "TPE1": TPE1,
+                                  "TALB": TALB}[frame](
+                                      encoding=3, text=meta[key]))
+                if meta.get("year"):
+                    tags.delall("TDRC")
+                    tags.add(TDRC(encoding=3, text=str(meta["year"])))
+                if meta.get("track"):
+                    tags.delall("TRCK")
+                    tags.add(TRCK(encoding=3, text=str(meta["track"])))
+            if cover:
+                tags.delall("APIC")
+                tags.add(APIC(encoding=3, mime=_cover_mime(cover), type=3,
+                              desc="Cover", data=cover))
+            if lyrics:
+                tags.delall("USLT")
+                tags.add(USLT(encoding=3, lang="eng", text=lyrics))
+            audio.save()
+            return True
+        if ext == ".wma":
+            from mutagen.asf import ASF, ASFPicture
+            audio = ASF(path)
+            if meta:
+                for key, field in (("Title", "title"),
+                                   ("Author", "artist"),
+                                   ("WM/AlbumTitle", "album"),
+                                   ("WM/Year", "year")):
+                    if meta.get(field):
+                        audio[key] = [str(meta[field])]
+                if meta.get("track"):
+                    num, _total = _track_pair(meta["track"])
+                    if num:
+                        audio["WM/TrackNumber"] = [str(num)]
+            if cover:
+                pic = ASFPicture()
+                pic.data = cover
+                pic.type = 3
+                pic.mime = _cover_mime(cover)
+                audio["WM/Picture"] = [pic]
+            if lyrics:
+                audio["WM/Lyrics"] = [lyrics]
+            audio.save()
+            return True
     except Exception:
         return False
     return False
@@ -711,10 +955,21 @@ def split_artist_title(stem: str) -> tuple:
     return "", clean_title(stem)
 
 
+def _norm_text(s: str) -> str:
+    """Unicode-aware normalisation for matching (1.5.0): NFKC +
+    casefold, keeping letters, digits and combining marks from
+    every script. The old ASCII-only filter erased Arabic titles
+    entirely, so they never matched in playlists/in-library and
+    collided into one duplicate key."""
+    text = unicodedata.normalize("NFKC", s or "").casefold()
+    kept = [ch for ch in text
+            if ch.isalnum() or unicodedata.category(ch).startswith("M")
+            or ch.isspace()]
+    return " ".join("".join(kept).split())
+
+
 def _sim(a: str, b: str) -> float:
-    def norm(s):
-        return re.sub(r"[^a-z0-9 ]", "", (s or "").lower()).strip()
-    a, b = norm(a), norm(b)
+    a, b = _norm_text(a), _norm_text(b)
     if not a or not b:
         return 0.0
     return difflib.SequenceMatcher(None, a, b).ratio()
@@ -830,8 +1085,22 @@ async def _fetch_lyrics_lrclib(title: str, artist: str,
                             headers=META_UA)
             if r.status_code == 200:
                 for item in r.json() or []:
-                    if item.get("plainLyrics"):
-                        return item["plainLyrics"]
+                    if not item.get("plainLyrics"):
+                        continue
+                    # Verify the hit is actually this song before
+                    # embedding its lyrics (1.5.0): the first search
+                    # result used to be accepted unchecked, so an
+                    # untagged "Intro.mp3" got another band's words.
+                    if _sim(title, item.get("trackName") or "") < 0.8:
+                        continue
+                    if artist and _sim(
+                            artist, item.get("artistName") or "") < 0.6:
+                        continue
+                    item_dur = float(item.get("duration") or 0)
+                    if duration and item_dur and \
+                            abs(item_dur - duration) > 5:
+                        continue
+                    return item["plainLyrics"]
     except Exception:
         return None
     return None
@@ -916,6 +1185,16 @@ async def enrich_file(path: str, want_meta: bool, want_lyrics: bool,
                     "track": known.get("track"),
                     "cover_url": known.get("cover_url"),
                     "source": "spotify"}
+        elif meta and known:
+            # Authoritative metadata (Spotify link, cue sheet) wins
+            # over the identification guess (1.5.0): iTunes used to
+            # overwrite the exact Spotify album and track number,
+            # and cue-split tracks lost their cue tags the same way.
+            for field in ("title", "artist", "album", "year", "track"):
+                if known.get(field):
+                    meta[field] = known[field]
+            if known.get("cover_url"):
+                meta["cover_url"] = known["cover_url"]
         if meta:
             report["matched"] = True
             report["source"] = meta["source"]
@@ -992,6 +1271,156 @@ def library_index() -> tuple:
     return names, sizes
 
 
+def library_name_sizes() -> dict:
+    """Lowercased filename -> set of sizes present under that name.
+    The duplicate check matches name AND size together (1.5.0): a
+    different song that happens to share a filename ("01 - Intro")
+    is no longer reported as already in the library."""
+    index: dict[str, set] = {}
+    for root, _dirs, files in os.walk(LIBRARY_DIR):
+        for f in files:
+            if os.path.splitext(f)[1].lower() in AUDIO_EXTS:
+                try:
+                    index.setdefault(f.lower(), set()).add(
+                        os.path.getsize(os.path.join(root, f)))
+                except OSError:
+                    pass
+    return index
+
+
+# ------------------------------------- saved-source record (1.5.0) --
+# Idempotency for lost replies: every successful save records its
+# source identity (SHA-256 of the uploaded bytes, or the submitted
+# URL) -> the result it produced. A retry of the same source gets
+# the stored result back instead of a " (2)" duplicate, as long as
+# the saved files are still in the library.
+
+_saved_lock = threading.Lock()
+
+
+def _saved_file() -> str:
+    return os.path.join(DATA_DIR, "saved_sources.json")
+
+
+def _saved_load() -> dict:
+    try:
+        with open(_saved_file(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def saved_lookup(key: str) -> dict | None:
+    """The stored result for this source, or None. Stale records
+    (files since deleted from the library) do not count."""
+    if not key:
+        return None
+    with _saved_lock:
+        record = _saved_load().get(key)
+    if not isinstance(record, dict):
+        return None
+    rel_paths = record.get("rel_paths") or []
+    if not rel_paths:
+        return None
+    for rel in rel_paths:
+        if not os.path.isfile(os.path.join(LIBRARY_DIR, rel)):
+            return None
+    result = dict(record.get("result") or {})
+    result["already_saved"] = True
+    return result
+
+
+def saved_store(key: str, result: dict, rel_paths: list) -> None:
+    if not key or not rel_paths:
+        return
+    with _saved_lock:
+        data = _saved_load()
+        data[key] = {"result": result, "rel_paths": rel_paths,
+                     "at": int(time.time())}
+        # Keep the record bounded: oldest entries go first.
+        if len(data) > 5000:
+            for old in sorted(data, key=lambda k: data[k].get("at", 0)
+                              )[:len(data) - 5000]:
+                del data[old]
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = _saved_file() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, _saved_file())
+        except OSError:
+            pass
+
+
+def _result_rel_paths(entries: list) -> list:
+    return [e["rel_path"] for e in entries if e.get("rel_path")]
+
+
+def _looks_like_text(path: str) -> bool:
+    """True when the file's head is plainly a text document (HTML
+    error page, JSON) rather than audio bytes. Deliberately
+    conservative: exotic-but-real audio must never be refused."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(512)
+    except OSError:
+        return False
+    stripped = head.lstrip()
+    if stripped.startswith((b"<", b"{")):
+        return True
+    try:
+        text = head.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+    return bool(text) and printable / len(text) > 0.95 \
+        and not head.startswith((b"ID3", b"fLaC", b"OggS", b"RIFF"))
+
+
+async def save_batch(prepared: list) -> list:
+    """Save a bundle all-or-nothing (1.5.0). Every track is
+    validated first (audio extension, non-empty, not a text page
+    in disguise); if any save then fails, the files this batch
+    already landed are removed again, so a retry starts clean
+    instead of duplicating half an album."""
+    for item in prepared:
+        local, fname = item["local"], item["fname"]
+        if os.path.splitext(fname)[1].lower() not in AUDIO_EXTS:
+            raise HTTPException(
+                415, f"Not an audio file we can add: {fname}")
+        try:
+            size = os.path.getsize(local)
+        except OSError:
+            size = 0
+        if size == 0:
+            raise HTTPException(400, f"That file is empty: {fname}")
+        if _looks_like_text(local):
+            raise HTTPException(
+                400, f"That file is not readable audio: {fname}")
+    saved = []
+    try:
+        for i, item in enumerate(prepared):
+            saved.append(await save_processed(
+                item["local"], item["fname"], item.get("source", "file"),
+                item.get("want_meta", False), item.get("want_lyrics", False),
+                item.get("sort", False), known=item.get("known"),
+                bundled_cover=item.get("bundled_cover"),
+                bundled_lyrics=item.get("bundled_lyrics"),
+                scan=(i == len(prepared) - 1),
+                tag_overrides=item.get("tag_overrides")))
+    except BaseException:
+        for entry in saved:
+            rel = entry.get("rel_path")
+            if rel:
+                try:
+                    os.unlink(os.path.join(LIBRARY_DIR, rel))
+                except OSError:
+                    pass
+        raise
+    return saved
+
+
 def _sort_subdir(path: str) -> str:
     """'Artist/Album' from the file's (possibly enriched) tags."""
     t = read_tags(path)
@@ -1007,7 +1436,8 @@ async def save_processed(local: str, fname: str, source: str,
                          sort: bool, known: dict | None = None,
                          bundled_cover: bytes | None = None,
                          bundled_lyrics: str | None = None,
-                         scan: bool = True) -> dict:
+                         scan: bool = True,
+                         tag_overrides: dict | None = None) -> dict:
     """Enrich (optional) -> sort into Artist/Album (optional) -> save.
 
     Bundled cover art / lyrics (0.6.0) come with the upload itself —
@@ -1024,9 +1454,30 @@ async def save_processed(local: str, fname: str, source: str,
         if write_tags(local, None, bundled_cover, bundled_lyrics):
             if bundled_lyrics:
                 report["lyrics_embedded"] = True
+    # Tag-fixer edits land on the temp file BEFORE sorting (1.5.0),
+    # so the Artist/Album folder follows the corrected tags, not
+    # the ones enrichment guessed. The user's own files are never
+    # touched; this is the server's copy.
+    overrides_applied = None
+    overrides_clean: dict = {}
+    if tag_overrides:
+        overrides_clean = {k: str(tag_overrides[k]).strip()
+                           for k in ("title", "artist", "album",
+                                     "year", "track")
+                           if tag_overrides.get(k) is not None
+                           and str(tag_overrides[k]).strip()}
+        if overrides_clean:
+            overrides_applied = write_tags(
+                local, overrides_clean, None, None)
     info = extract_file_info(local)
     subdir = _sort_subdir(local) if sort else ""
     entry = await finish_save(local, fname, source, subdir, scan=scan)
+    if overrides_applied is not None:
+        # Honest reporting (1.5.0): the app used to claim success
+        # even when the tag write had failed.
+        entry["tag_overrides"] = overrides_applied
+        if not overrides_applied:
+            entry["tag_write_failed"] = True
     entry["enriched"] = report["matched"]
     entry["metadata_source"] = report["source"]
     entry["lyrics_embedded"] = report["lyrics_embedded"]
@@ -1040,11 +1491,63 @@ async def save_processed(local: str, fname: str, source: str,
         entry["album"] = info["album"]
     if report["title"]:
         entry["matched_title"] = report["title"]
+    if overrides_applied and overrides_clean.get("title"):
+        entry["matched_title"] = overrides_clean["title"]
     return entry
 
 
 def _flag(value) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+# ------------------------------------------------------- SSRF guard --
+# A pasted link (or a media URL harvested from a pasted page) must
+# not make the server call devices on the home network (1.5.0).
+# Hosts that resolve to non-global addresses are refused, including
+# after redirects. ALLOW_PRIVATE_URLS=1 disables the guard (tests
+# with loopback stubs; deliberate LAN use).
+
+def _host_is_private(host: str) -> bool:
+    if _flag(os.environ.get("ALLOW_PRIVATE_URLS", "")):
+        return False
+    host = (host or "").strip().strip("[]").lower()
+    if not host:
+        return True
+    if host in ("localhost",) or host.endswith(".local"):
+        return True
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False  # unresolvable: the fetch itself will fail
+    for info in infos:
+        try:
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _assert_public_url(url: str) -> None:
+    host = urllib.parse.urlparse(url or "").hostname or ""
+    if await asyncio.to_thread(_host_is_private, host):
+        raise HTTPException(
+            400, "That link points at a private network address, "
+                 "which NaviUpload will not fetch")
+
+
+async def _redirect_guard(response) -> None:
+    """httpx response hook: refuse to follow a redirect onto a
+    private address. Raising here stops the next request."""
+    host = response.url.host or ""
+    if _host_is_private(host):
+        raise HTTPException(
+            400, "That link redirected to a private network "
+                 "address, which NaviUpload will not fetch")
 
 
 # ---------------------------------------------------------------- TorBox --
@@ -1093,10 +1596,23 @@ def _collect_audio(local: str, fname: str, workdir: str, results: list) -> None:
     ext = os.path.splitext(fname)[1].lower()
     if ext == ".zip":
         zdir = tempfile.mkdtemp(dir=workdir)
-        with zipfile.ZipFile(local) as zf:
-            zf.extractall(zdir)
+        try:
+            with zipfile.ZipFile(local) as zf:
+                # Same expansion cap as uploaded ZIPs (1.5.0): a
+                # small ZIP link must not expand to fill the disk.
+                total = sum(max(info.file_size, 0)
+                            for info in zf.infolist())
+                if total > MAX_BYTES:
+                    raise HTTPException(413, "ZIP contents too large")
+                zf.extractall(zdir)
+        except zipfile.BadZipFile:
+            raise HTTPException(400, "That ZIP file could not be opened")
         for root, _dirs, names in os.walk(zdir):
+            if "__MACOSX" in root.split(os.sep):
+                continue
             for n in names:
+                if n.startswith("."):
+                    continue
                 if os.path.splitext(n)[1].lower() in AUDIO_EXTS:
                     results.append((os.path.join(root, n), n))
         os.unlink(local)
@@ -1184,8 +1700,9 @@ async def _download_to_file(url: str, dest: str, headers=None) -> dict:
     seconds} describing how it actually came down."""
     started = time.monotonic()
     info = {"accelerated": False, "connections": 1, "bytes": 0}
-    async with httpx.AsyncClient(timeout=900, follow_redirects=True,
-                                 trust_env=False) as client:
+    async with httpx.AsyncClient(
+            timeout=900, follow_redirects=True, trust_env=False,
+            event_hooks={"response": [_redirect_guard]}) as client:
         total = None
         try:
             async with client.stream(
@@ -1270,7 +1787,7 @@ async def fetch_with_torbox(url: str, workdir: str, key: str = "") -> list:
             raise HTTPException(504, "TorBox did not finish the download in time")
 
         results = []
-        for f in files:
+        for index, f in enumerate(files):
             fname = sanitize_filename(
                 f.get("name") or f.get("filename") or f.get("file_name") or "")
             ext = os.path.splitext(fname)[1].lower()
@@ -1283,7 +1800,10 @@ async def fetch_with_torbox(url: str, workdir: str, key: str = "") -> list:
             dl = r.json().get("data")
             if not isinstance(dl, str) or not dl.startswith("http"):
                 raise HTTPException(502, "TorBox did not return a download link")
-            local = os.path.join(workdir, f"torbox-{fname}")
+            # Indexed temp name (1.5.0): CD1/01 - Intro.mp3 and
+            # CD2/01 - Intro.mp3 used to share one temp file and
+            # the first track was lost.
+            local = os.path.join(workdir, f"torbox-{index}-{fname}")
             await _download_to_file(dl, local)
             _collect_audio(local, fname, workdir, results)
     if not results:
@@ -1393,14 +1913,14 @@ async def fetch_with_premiumize(url: str, workdir: str, key: str = "") -> list:
                 raise HTTPException(502, "Premiumize finished but returned no files")
 
         results = []
-        for entry in content:
+        for index, entry in enumerate(content):
             link = entry.get("link") or entry.get("stream_link")
             path = entry.get("path") or entry.get("name") or ""
             fname = sanitize_filename(os.path.basename(path.rstrip("/")))
             ext = os.path.splitext(fname)[1].lower()
             if not link or (ext not in AUDIO_EXTS and ext != ".zip"):
                 continue
-            local = os.path.join(workdir, f"premiumize-{fname}")
+            local = os.path.join(workdir, f"premiumize-{index}-{fname}")
             await _download_to_file(link, local)
             _collect_audio(local, fname, workdir, results)
     if not results:
@@ -1416,7 +1936,7 @@ def fetch_with_ytdlp(url: str, workdir: str) -> list:
             501, "This link needs yt-dlp, which is not installed on the server")
     is_playlist = "list=" in url or "/playlist" in url
     if is_playlist:
-        extra = ["--playlist-end", "50", "-o",
+        extra = ["--playlist-end", "50", "--ignore-errors", "-o",
                  os.path.join(workdir, "%(playlist_index)03d - %(title)s.%(ext)s")]
     else:
         extra = ["--no-playlist", "-o",
@@ -1424,11 +1944,14 @@ def fetch_with_ytdlp(url: str, workdir: str) -> list:
     proc = subprocess.run(
         ["yt-dlp", "-x", "--audio-format", "mp3", "--audio-quality", "0",
          *extra, url],
-        capture_output=True, text=True, timeout=1800,
+        capture_output=True, text=True, errors="replace", timeout=1800,
     )
     produced = sorted(os.path.join(workdir, f) for f in os.listdir(workdir)
                       if f.lower().endswith(".mp3"))
-    if proc.returncode != 0 or not produced:
+    # One unavailable playlist entry makes yt-dlp exit non-zero;
+    # the songs it did fetch are still good (1.5.0). Fail only
+    # when nothing was produced.
+    if not produced:
         raise HTTPException(502, "yt-dlp could not fetch that link: "
                             + _clean_error(proc.stderr or proc.stdout))
     return produced
@@ -1548,7 +2071,7 @@ def _convert_video_to_mp3(local: str, workdir: str, index: int) -> str:
     proc = subprocess.run(
         ["ffmpeg", "-y", "-i", local, "-vn", "-codec:a", "libmp3lame",
          "-q:a", "0", out],
-        capture_output=True, text=True, timeout=1800)
+        capture_output=True, text=True, errors="replace", timeout=1800)
     if proc.returncode != 0 or not os.path.exists(out):
         raise HTTPException(502, "The website video could not be converted "
                             "to audio: " + _clean_error(proc.stderr))
@@ -1566,7 +2089,7 @@ def _fetch_hls_sync(url: str, workdir: str, index: int, referer: str) -> str:
         ["ffmpeg", "-y", "-user_agent", ua,
          "-headers", f"Referer: {referer}\r\n",
          "-i", url, "-vn", "-codec:a", "libmp3lame", "-q:a", "0", out],
-        capture_output=True, text=True, timeout=1800)
+        capture_output=True, text=True, errors="replace", timeout=1800)
     if proc.returncode != 0 or not os.path.exists(out):
         raise HTTPException(502, "The website stream could not be "
                             "downloaded: " + _clean_error(proc.stderr))
@@ -1604,6 +2127,7 @@ async def fetch_from_website(url: str, workdir: str) -> list:
 
 
 async def _fetch_from_website(url: str, workdir: str) -> list:
+    await _assert_public_url(url)
     if _website_url_ext(url) == ".m3u8":
         local = await asyncio.to_thread(_fetch_hls_sync, url, workdir, 0, url)
         return [(local, "Website Stream.mp3")]
@@ -1612,8 +2136,9 @@ async def _fetch_from_website(url: str, workdir: str) -> list:
     results: list = []
     page_text = ""
     final_url = url
-    async with httpx.AsyncClient(timeout=900, follow_redirects=True,
-                                 trust_env=False) as client:
+    async with httpx.AsyncClient(
+            timeout=900, follow_redirects=True, trust_env=False,
+            event_hooks={"response": [_redirect_guard]}) as client:
         async with client.stream("GET", url, headers=headers) as resp:
             if resp.status_code != 200:
                 raise HTTPException(
@@ -1668,6 +2193,9 @@ async def _fetch_from_website(url: str, workdir: str) -> list:
         if ext and os.path.splitext(fname)[1].lower() != ext:
             fname = sanitize_filename(fname + ext)
         try:
+            # Page-harvested URLs get the same private-network
+            # refusal as the submitted link (1.5.0).
+            await _assert_public_url(candidate)
             if ext == ".m3u8":
                 local = await asyncio.to_thread(
                     _fetch_hls_sync, candidate, workdir, i, final_url)
@@ -1815,7 +2343,7 @@ def fetch_spotify_audio(track: dict, workdir: str, index: int) -> str:
          "--no-playlist", "-o",
          os.path.join(subdir, "%(title)s.%(ext)s"),
          f"ytsearch1:{query}"],
-        capture_output=True, text=True, timeout=900)
+        capture_output=True, text=True, errors="replace", timeout=900)
     produced = sorted(os.path.join(subdir, f) for f in os.listdir(subdir)
                       if f.lower().endswith(".mp3"))
     if proc.returncode != 0 or not produced:
@@ -1892,6 +2420,44 @@ async def fetch_drive_file(file_id: str, workdir: str) -> tuple:
     return dest, name
 
 
+# ------------------------------------------------- /url jobs (1.5.0) --
+# A long link job (Spotify album, big ZIP) can run for many minutes;
+# through the Cloudflare tunnel the synchronous response dies around
+# the two-minute mark while the server keeps working, and the retry
+# duplicated everything. Clients may now ask for async mode: POST
+# /url {"async": true} returns a job id immediately and the result
+# is polled from GET /url/status. The synchronous shape is unchanged
+# for older clients (iOS 0.6.0).
+
+_url_jobs: dict[str, dict] = {}
+_url_jobs_lock = threading.Lock()
+
+
+def _job_prune() -> None:
+    cutoff = time.time() - 3600
+    with _url_jobs_lock:
+        for job_id in [j for j, v in _url_jobs.items()
+                       if v.get("at", 0) < cutoff]:
+            del _url_jobs[job_id]
+
+
+async def _run_url_job(job_id: str, url: str, want_meta: bool,
+                       want_lyrics: bool, want_sort: bool,
+                       tb_key: str, pm_key: str) -> None:
+    try:
+        result = await _process_url(url, want_meta, want_lyrics,
+                                    want_sort, tb_key, pm_key)
+        state = {"state": "done", "result": result, "at": time.time()}
+    except HTTPException as exc:
+        state = {"state": "error", "error": str(exc.detail),
+                 "at": time.time()}
+    except Exception as exc:  # never leave a job hanging
+        state = {"state": "error", "error": _clean_error(str(exc)),
+                 "at": time.time()}
+    with _url_jobs_lock:
+        _url_jobs[job_id] = state
+
+
 @app.post("/url")
 async def upload_url(
     request: Request,
@@ -1913,6 +2479,61 @@ async def upload_url(
     want_meta = _flag(body.get("enrich", True))
     want_lyrics = _flag(body.get("lyrics", True))
     want_sort = _flag(body.get("sort", False))
+    tb_key = (x_torbox_key or "").strip() or TORBOX_API_KEY
+    pm_key = (x_premiumize_key or "").strip() or PREMIUMIZE_API_KEY
+    if _flag(body.get("async", False)):
+        _job_prune()
+        job_id = secrets.token_hex(12)
+        task = asyncio.create_task(_run_url_job(
+            job_id, url, want_meta, want_lyrics, want_sort,
+            tb_key, pm_key))
+        with _url_jobs_lock:
+            # Keep a strong reference: a bare create_task can be
+            # garbage-collected mid-flight.
+            _url_jobs[job_id] = {"state": "running", "at": time.time(),
+                                 "_task": task}
+        return {"job_id": job_id, "state": "running"}
+    return await _process_url(url, want_meta, want_lyrics, want_sort,
+                              tb_key, pm_key)
+
+
+@app.get("/url/status")
+async def url_status(job_id: str = "",
+                     x_upload_token: str | None = Header(default=None)
+                     ) -> dict:
+    require_token(x_upload_token)
+    with _url_jobs_lock:
+        job = _url_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Unknown job")
+    return {"job_id": job_id,
+            **{k: v for k, v in job.items() if not k.startswith("_")}}
+
+
+async def _is_readable_audio(path: str) -> bool:
+    """True when ffprobe (or mutagen, without ffprobe) sees an audio
+    stream — a file-host HTML page saved as .mp3 does not (1.5.0)."""
+    if shutil.which("ffprobe"):
+        codec, _rate = await asyncio.to_thread(_probe_codec, path)
+        return bool(codec)
+    if _HAS_MUTAGEN:
+        try:
+            return mutagen.File(path) is not None
+        except Exception:
+            return False
+    return True
+
+
+async def _process_url(url: str, want_meta: bool, want_lyrics: bool,
+                       want_sort: bool, tb_key: str,
+                       pm_key: str) -> dict:
+    await _assert_public_url(url)
+    # Idempotency (1.5.0): the same link submitted again (lost
+    # reply, tunnel timeout, app retry) returns the stored result.
+    url_key = "url:" + url
+    stored = saved_lookup(url_key)
+    if stored is not None:
+        return stored
 
     os.makedirs(DATA_DIR, exist_ok=True)
     workdir = tempfile.mkdtemp(dir=DATA_DIR)
@@ -1927,44 +2548,13 @@ async def upload_url(
                      .get("filename") or [""])[0]
             if qname:
                 direct_name = sanitize_filename(qname)
-        if os.path.splitext(direct_name)[1].lower() in AUDIO_EXTS:
-            tmp = os.path.join(workdir, direct_name)
-            dl_info = await _download_to_file(url, tmp)
-            result = await save_processed(tmp, direct_name, "url",
-                                          want_meta, want_lyrics, want_sort)
-            result["download"] = dl_info
-            return result
-        if os.path.splitext(direct_name)[1].lower() == ".zip":
-            # A direct ZIP (an album bundle, a TorBox CDN zip link):
-            # download it and save every audio file inside, exactly
-            # like a debrid bundle.
-            tmp = os.path.join(workdir, direct_name)
-            dl_info = await _download_to_file(url, tmp)
-            collected: list = []
-            try:
-                _collect_audio(tmp, direct_name, workdir, collected)
-            except Exception:
-                raise HTTPException(400, "That ZIP file could not be opened")
-            if not collected:
-                raise HTTPException(
-                    400, "That ZIP contains no audio files we can add")
-            saved = []
-            for local, fname in collected:
-                saved.append(await save_processed(
-                    local, fname, "url", want_meta, want_lyrics,
-                    want_sort))
-            first = saved[0]
-            first["download"] = dl_info
-            if len(saved) > 1:
-                first["also_saved"] = len(saved) - 1
-                first["files"] = [dict(e) for e in saved]
-            return first
+        direct_ext = os.path.splitext(direct_name)[1].lower()
 
         # Spotify track / album / playlist: resolve the track list
         # from the public embed page, fetch each song's audio through
         # yt-dlp search, and tag with the exact Spotify metadata. A
-        # track that fails to download never sinks the rest of the
-        # album / playlist; it is reported in "failed_tracks".
+        # track that fails never sinks the rest of the album /
+        # playlist; it is reported in "failed_tracks".
         if _SPOTIFY_OTHER_RE.search(url):
             raise HTTPException(
                 400, "Only Spotify track, album and playlist links "
@@ -1983,15 +2573,17 @@ async def upload_url(
                     # event loop (stats/uploads) while it runs.
                     local = await asyncio.to_thread(
                         fetch_spotify_audio, track, workdir, i)
-                except HTTPException:
+                    fname = sanitize_filename(
+                        f"{track['artist']} - {track['title']}.mp3")
+                    saved.append(await save_processed(
+                        local, fname, "url", want_meta, want_lyrics,
+                        want_sort, known=track))
+                except Exception:
+                    # Any per-track failure (yt-dlp timeout included,
+                    # which is not an HTTPException) fails that
+                    # track only (1.5.0).
                     failed.append(
                         f"{track['artist']} - {track['title']}".strip(" -"))
-                    continue
-                fname = sanitize_filename(
-                    f"{track['artist']} - {track['title']}.mp3")
-                saved.append(await save_processed(
-                    local, fname, "url", want_meta, want_lyrics,
-                    want_sort, known=track))
             if not saved:
                 raise HTTPException(
                     502, "None of the tracks from that Spotify link "
@@ -2003,6 +2595,8 @@ async def upload_url(
                 first["files"] = [dict(e) for e in saved]
             if failed:
                 first["failed_tracks"] = failed
+            else:
+                saved_store(url_key, first, _result_rel_paths(saved))
             return first
 
         # Google Drive file links go through Drive's direct-download
@@ -2010,16 +2604,18 @@ async def upload_url(
         drive_id = drive_file_id(url)
         if drive_id:
             local, fname = await fetch_drive_file(drive_id, workdir)
-            return await save_processed(local, fname, "url",
-                                        want_meta, want_lyrics, want_sort)
+            result = await save_processed(local, fname, "url",
+                                          want_meta, want_lyrics,
+                                          want_sort)
+            saved_store(url_key, result, _result_rel_paths([result]))
+            return result
 
-        # Debrid routes first when the link is on a provider's hoster
-        # list and that provider's key is available: TorBox, then
-        # Premiumize. Keys come from the app per request (X-TorBox-Key /
-        # X-Premiumize-Key headers) when present, else the server's own
-        # environment. A provider failure never blocks the next route.
-        tb_key = (x_torbox_key or "").strip() or TORBOX_API_KEY
-        pm_key = (x_premiumize_key or "").strip() or PREMIUMIZE_API_KEY
+        # Debrid routes before the direct-file route (1.5.0): a
+        # file-host link that merely ends in .mp3/.zip used to be
+        # downloaded raw (often an HTML page saved as a song) and
+        # TorBox/Premiumize were never asked. Keys come from the app
+        # per request when present, else the server environment. A
+        # provider failure never blocks the next route.
         provider_error = None
         for key, matches, fetch, label in (
             (tb_key, torbox_matches, fetch_with_torbox, "torbox"),
@@ -2028,19 +2624,76 @@ async def upload_url(
             if not await matches(url, key):
                 continue
             try:
-                saved = []
-                for local, fname in await fetch(url, workdir, key):
-                    saved.append(await save_processed(
-                        local, fname, "url",
-                        want_meta, want_lyrics, want_sort))
+                collected = await fetch(url, workdir, key)
+                saved = await save_batch([{
+                    "local": local, "fname": fname, "source": "url",
+                    "want_meta": want_meta, "want_lyrics": want_lyrics,
+                    "sort": want_sort} for local, fname in collected])
                 first = saved[0]
                 first["via"] = label
                 if len(saved) > 1:
                     first["also_saved"] = len(saved) - 1
                     first["files"] = [dict(e) for e in saved]
+                saved_store(url_key, first, _result_rel_paths(saved))
+                return first
+            except Exception as exc:
+                # A dropped connection is not an HTTPException; it
+                # must still fall through to the next route (1.5.0).
+                if isinstance(exc, HTTPException):
+                    provider_error = provider_error or exc
+                else:
+                    provider_error = provider_error or HTTPException(
+                        502, f"{label} fetch failed: "
+                             + _clean_error(str(exc)))
+
+        # Direct audio / ZIP links. The download is validated as
+        # real audio before anything is saved; an HTML page behind
+        # an .mp3 name falls through to yt-dlp / the website
+        # downloader instead of landing in the library (1.5.0).
+        direct_error = None
+        if direct_ext in AUDIO_EXTS:
+            tmp = os.path.join(workdir, direct_name)
+            try:
+                dl_info = await _download_to_file(url, tmp)
+                if not await _is_readable_audio(tmp):
+                    raise HTTPException(
+                        422, "That link did not deliver an audio file")
+                digest = await asyncio.to_thread(_sha256_file, tmp)
+                stored = saved_lookup("sha256:" + digest)
+                if stored is not None:
+                    return stored
+                result = await save_processed(
+                    tmp, direct_name, "url", want_meta, want_lyrics,
+                    want_sort)
+                result["download"] = dl_info
+                saved_store(url_key, result, _result_rel_paths([result]))
+                saved_store("sha256:" + digest, result,
+                            _result_rel_paths([result]))
+                return result
+            except HTTPException as exc:
+                direct_error = exc
+        elif direct_ext == ".zip":
+            tmp = os.path.join(workdir, direct_name)
+            try:
+                dl_info = await _download_to_file(url, tmp)
+                collected = []
+                _collect_audio(tmp, direct_name, workdir, collected)
+                if not collected:
+                    raise HTTPException(
+                        400, "That ZIP contains no audio files we can add")
+                saved = await save_batch([{
+                    "local": local, "fname": fname, "source": "url",
+                    "want_meta": want_meta, "want_lyrics": want_lyrics,
+                    "sort": want_sort} for local, fname in collected])
+                first = saved[0]
+                first["download"] = dl_info
+                if len(saved) > 1:
+                    first["also_saved"] = len(saved) - 1
+                    first["files"] = [dict(e) for e in saved]
+                saved_store(url_key, first, _result_rel_paths(saved))
                 return first
             except HTTPException as exc:
-                provider_error = provider_error or exc
+                direct_error = exc
 
         # Anything else (YouTube, SoundCloud, a page link): yt-dlp -> MP3.
         # to_thread for the same reason as the Spotify route: a long
@@ -2060,18 +2713,21 @@ async def upload_url(
             except HTTPException:
                 if provider_error is not None:
                     raise provider_error
+                if direct_error is not None and \
+                        direct_error.status_code in (400, 422):
+                    raise direct_error
                 raise ytdlp_error
-        saved = []
-        for produced, fname in website_files:
-            saved.append(await save_processed(
-                produced, fname, "url",
-                want_meta, want_lyrics, want_sort))
+        saved = await save_batch([{
+            "local": local, "fname": fname, "source": "url",
+            "want_meta": want_meta, "want_lyrics": want_lyrics,
+            "sort": want_sort} for local, fname in website_files])
         first = saved[0]
         if via:
             first["via"] = via
         if len(saved) > 1:
             first["also_saved"] = len(saved) - 1
             first["files"] = [dict(e) for e in saved]
+        saved_store(url_key, first, _result_rel_paths(saved))
         return first
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -2098,25 +2754,35 @@ async def stats(x_upload_token: str | None = Header(default=None)) -> dict:
 @app.post("/check")
 async def check(request: Request,
                 x_upload_token: str | None = Header(default=None)) -> dict:
-    """Duplicate check: for each {name, size}, is a file with that name
-    (or that exact size) already in the library?"""
+    """Duplicate check: for each {name, size, sha256?}, is this file
+    already in the library? A SHA-256 the server has saved before
+    is proof; otherwise name AND size must both match a library
+    file (1.5.0 — name alone skipped different songs that share a
+    filename, and the old 200-item cap silently unchecked the
+    rest of a big batch)."""
     require_token(x_upload_token)
     try:
         body = await request.json()
     except Exception:
         raise HTTPException(400, "Body must be JSON: {\"items\": [...]}")
     items = (body or {}).get("items") or []
-    names, sizes = library_index()
+    name_sizes = library_name_sizes()
+    _names, sizes = library_index()
     results = []
-    for it in items[:200]:
+    for it in items[:5000]:
         name = str((it or {}).get("name") or "")
         try:
             size = int((it or {}).get("size") or 0)
         except (TypeError, ValueError):
             size = 0
+        sha = str((it or {}).get("sha256") or "").strip().lower()
+        exists = bool(size) and size in name_sizes.get(
+            os.path.basename(name).lower(), set())
+        if sha and saved_lookup("sha256:" + sha) is not None:
+            exists = True
         results.append({
             "name": name,
-            "exists": os.path.basename(name).lower() in names,
+            "exists": exists,
             "same_size": bool(size) and size in sizes,
         })
     return {"results": results}
@@ -2200,15 +2866,16 @@ async def upload_tracks(
             try:
                 local = await asyncio.to_thread(
                     fetch_spotify_audio, track, workdir, i)
-            except HTTPException:
+                fname = sanitize_filename(
+                    f"{track['artist']} - {track['title']}.mp3")
+                saved.append(await save_processed(
+                    local, fname, "url", want_meta, want_lyrics,
+                    want_sort, known=track))
+            except Exception:
+                # Per-track failure (timeouts included) fails that
+                # track only, never the batch (1.5.0).
                 failed.append(
                     f"{track['artist']} - {track['title']}".strip(" -"))
-                continue
-            fname = sanitize_filename(
-                f"{track['artist']} - {track['title']}.mp3")
-            saved.append(await save_processed(
-                local, fname, "url", want_meta, want_lyrics, want_sort,
-                known=track))
         if not saved:
             raise HTTPException(
                 502, "None of the tracks could be downloaded")
@@ -2225,12 +2892,14 @@ async def upload_tracks(
 
 
 def _dup_key_part(text: str) -> str:
-    """Normalise a title/artist for duplicate matching: lowercase,
-    drop bracketed extras ((feat. ...), [Remaster] ...), keep only
-    letters and digits."""
-    text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", (text or "").lower())
-    text = re.sub(r"[^a-z0-9]+", " ", text)
-    return " ".join(text.split())
+    """Normalise a title/artist for duplicate matching (1.5.0):
+    Unicode-aware (Arabic titles survive), and only feat./remaster
+    brackets are dropped — "(Live)" is a different recording and
+    must not match the studio version."""
+    text = re.sub(
+        r"[\(\[]\s*(?:feat\.?|ft\.?|featuring|remaster(?:ed)?)\b[^\)\]]*[\)\]]",
+        " ", text or "", flags=re.I)
+    return _norm_text(text)
 
 
 def find_duplicates() -> dict:
@@ -2250,10 +2919,13 @@ def find_duplicates() -> dict:
             scanned += 1
             tags = read_tags(path)
             title = tags["title"] or os.path.splitext(name)[0]
-            key = (_dup_key_part(tags["artist"]) + "|"
-                   + _dup_key_part(title))
-            if key == "|":
+            title_key = _dup_key_part(title)
+            if not title_key:
+                # No usable title: never group it. Grouping on an
+                # empty key is how different songs got deleted
+                # as "extra copies" (1.5.0).
                 continue
+            key = _dup_key_part(tags["artist"]) + "|" + title_key
             groups.setdefault(key, []).append({
                 "file": os.path.relpath(path, LIBRARY_DIR),
                 "size": size,
@@ -2266,14 +2938,30 @@ def find_duplicates() -> dict:
     for items in groups.values():
         if len(items) < 2:
             continue
-        # Biggest copy first: that's the one to keep.
-        items.sort(key=lambda i: i["size"], reverse=True)
-        extra = sum(i["size"] for i in items[1:])
-        wasted += extra
-        dupes.append({"title": items[0]["title"],
-                      "artist": items[0]["artist"],
-                      "files": items,
-                      "wasted_bytes": extra})
+        # Same key is not enough: copies must also agree on length
+        # (within ~2 s). A radio edit and the album version share a
+        # title but are not duplicates (1.5.0).
+        clusters: list[list] = []
+        for item in sorted(items, key=lambda i: i["duration"]):
+            placed = False
+            for cluster in clusters:
+                if abs(item["duration"] - cluster[0]["duration"]) <= 2:
+                    cluster.append(item)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([item])
+        for cluster in clusters:
+            if len(cluster) < 2:
+                continue
+            # Biggest copy first: that's the one to keep.
+            cluster.sort(key=lambda i: i["size"], reverse=True)
+            extra = sum(i["size"] for i in cluster[1:])
+            wasted += extra
+            dupes.append({"title": cluster[0]["title"],
+                          "artist": cluster[0]["artist"],
+                          "files": cluster,
+                          "wasted_bytes": extra})
     dupes.sort(key=lambda d: d["wasted_bytes"], reverse=True)
     return {"groups": dupes,
             "group_count": len(dupes),
@@ -2309,8 +2997,13 @@ async def delete_files(
     deleted, errors = [], []
     for rel in wanted[:200]:
         rel = str(rel or "")
-        path = os.path.realpath(os.path.join(base, rel))
-        if (not path.startswith(base + os.sep)
+        # Resolve only the parent folder (1.5.0): resolving the
+        # file itself followed symlinks, so deleting a symlinked
+        # copy deleted the real file it pointed at. The link is
+        # what gets unlinked now.
+        parent = os.path.realpath(os.path.join(base, os.path.dirname(rel)))
+        path = os.path.join(parent, os.path.basename(rel))
+        if ((parent != base and not parent.startswith(base + os.sep))
                 or os.path.splitext(path)[1].lower() not in AUDIO_EXTS):
             errors.append({"file": rel,
                            "error": "not a library audio file"})
@@ -2355,7 +3048,8 @@ def _decode_cover_b64(value) -> bytes | None:
 
 
 async def _apply_tag_overrides(entry: dict, overrides: dict | None,
-                               cover: bytes | None) -> dict:
+                               cover: bytes | None,
+                               lyrics: str | None = None) -> dict:
     """Write the app's tag overrides into a just-saved file. The
     file is already in the library (save_processed put it there) and
     the user's own files on their PC are never touched — the editor
@@ -2369,11 +3063,13 @@ async def _apply_tag_overrides(entry: dict, overrides: dict | None,
             value = overrides.get(key)
             if value is not None and str(value).strip():
                 clean[key] = str(value).strip()
-    if not clean and not cover:
+    if not clean and not cover and not lyrics:
         return entry
-    path = os.path.join(LIBRARY_DIR, entry.get("folder") or "",
-                        entry["saved_as"])
-    if os.path.exists(path) and write_tags(path, clean or None, cover, None):
+    rel = entry.get("rel_path") or os.path.join(
+        entry.get("folder") or "", entry["saved_as"])
+    path = os.path.join(LIBRARY_DIR, rel)
+    if os.path.exists(path) and write_tags(
+            path, clean or None, cover, lyrics):
         if clean.get("artist"):
             entry["artist"] = clean["artist"]
         if clean.get("album"):
@@ -2383,6 +3079,9 @@ async def _apply_tag_overrides(entry: dict, overrides: dict | None,
         entry["tag_overrides"] = True
         if await trigger_scan():
             entry["scan_triggered"] = True
+    else:
+        entry["tag_overrides"] = False
+        entry["tag_write_failed"] = True
     return entry
 
 
@@ -2466,10 +3165,15 @@ def _chunk_sweep() -> None:
         dirpath = os.path.join(_chunk_root(), entry)
         try:
             with open(os.path.join(dirpath, "meta.json")) as fh:
-                created = float(json.load(fh).get("created") or 0)
+                meta = json.load(fh)
+            # Expiry runs from last activity, matching _chunk_load
+            # (1.5.0): a paused upload is not deleted 24 h after
+            # it merely started.
+            last_active = float(meta.get("touched")
+                                or meta.get("created") or 0)
         except Exception:
-            created = 0
-        if now - created > CHUNK_SESSION_TTL:
+            last_active = 0
+        if now - last_active > CHUNK_SESSION_TTL:
             shutil.rmtree(dirpath, ignore_errors=True)
             _chunk_locks.pop(entry, None)
 
@@ -2499,12 +3203,26 @@ async def upload_init(request: Request,
     if size > MAX_BYTES:
         raise HTTPException(413, "File too large")
     _chunk_sweep()
+    # Only sessions still receiving count toward the cap (1.5.0):
+    # finished sessions keep their folder as a receipt for 24 h,
+    # and counting those stopped uploads after 8 chunked files.
+    active = 0
     try:
-        active = [e for e in os.listdir(_chunk_root())
-                  if _CHUNK_ID_RE.match(e)]
+        entries = os.listdir(_chunk_root())
     except OSError:
-        active = []
-    if len(active) >= 8:
+        entries = []
+    for entry in entries:
+        if not _CHUNK_ID_RE.match(entry):
+            continue
+        try:
+            with open(os.path.join(_chunk_root(), entry,
+                                   "meta.json")) as fh:
+                state = json.load(fh).get("state")
+        except Exception:
+            state = None
+        if state != "done":
+            active += 1
+    if active >= 8:
         raise HTTPException(
             429, "Too many uploads already in progress on the server")
     upload_id = secrets.token_hex(16)
@@ -2544,8 +3262,12 @@ async def upload_chunk(request: Request, upload_id: str = "",
     drop mid-body) is rolled back the same way, so the reported
     offset always names whole, verified chunks only."""
     require_token(x_upload_token)
-    dirpath, meta = _chunk_load(upload_id)
+    dirpath, _meta = _chunk_load(upload_id)
     async with _chunk_lock(upload_id):
+        # Reload inside the lock (1.5.0): state read before the
+        # lock is stale the moment a concurrent chunk/complete
+        # lands, which corrupted offsets and duplicated saves.
+        dirpath, meta = _chunk_load(upload_id)
         if meta.get("state") == "done":
             raise HTTPException(409, "That upload is already completed")
         if offset != meta["received"]:
@@ -2600,17 +3322,17 @@ async def _save_zip_upload(zip_path: str, want_meta: bool,
         if not tracks:
             raise HTTPException(
                 400, "That ZIP contains no audio files we can add")
-        saved = []
-        for t in tracks:
-            saved.append(await save_processed(
-                t["local"], t["fname"], "file",
-                want_meta, want_lyrics, want_sort,
-                bundled_cover=t["cover"], bundled_lyrics=t["lyrics"]))
+        saved = await save_batch([{
+            "local": t["local"], "fname": t["fname"], "source": "file",
+            "want_meta": want_meta, "want_lyrics": want_lyrics,
+            "sort": want_sort, "bundled_cover": t["cover"],
+            "bundled_lyrics": t["lyrics"]} for t in tracks])
         first = saved[0]
         first["via"] = "zip"
         if len(saved) > 1:
             first["also_saved"] = len(saved) - 1
             first["files"] = [s["saved_as"] for s in saved]
+        first["rel_paths"] = _result_rel_paths(saved)
         return first
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -2702,7 +3424,7 @@ def _probe_codec(path: str) -> tuple[str, int]:
             ["ffprobe", "-v", "error", "-select_streams", "a:0",
              "-show_entries", "stream=codec_name,sample_rate",
              "-of", "json", path],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, errors="replace", timeout=30)
         streams = json.loads(proc.stdout or "{}").get("streams") or []
         if streams:
             return (str(streams[0].get("codec_name") or ""),
@@ -2737,7 +3459,7 @@ def _ffmpeg_split(src: str, out: str, start: float,
         if end is not None:
             cmd += ["-t", f"{max(end - start, 0.1):.3f}"]
         cmd += ["-map", "0:a:0", "-map_metadata", "-1", "-c", "copy", out]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0 or not os.path.exists(out):
         raise HTTPException(500, "ffmpeg could not split the audio file")
 
@@ -2768,8 +3490,11 @@ async def _save_cue_upload(src: str, filename: str, cue_text: str,
         album_year = str(overrides.get("year") or "") or album_year
     workdir = tempfile.mkdtemp(dir=DATA_DIR if os.path.isdir(DATA_DIR) else None)
     try:
-        saved = []
+        # Split and tag every track before saving any of them
+        # (1.5.0): one bad track used to leave half an album in
+        # the library, and the retry duplicated it.
         total = len(tracks)
+        prepared = []
         for i, track in enumerate(tracks):
             out = os.path.join(workdir, f"track{i + 1:02d}{out_ext}")
             await asyncio.to_thread(_ffmpeg_split, src, out,
@@ -2784,10 +3509,16 @@ async def _save_cue_upload(src: str, filename: str, cue_text: str,
             write_tags(out, meta, cover, None)
             fname = (f"{artist} - {title}{out_ext}" if artist
                      else f"{title}{out_ext}")
-            saved.append(await save_processed(
-                out, fname, "file", want_meta, want_lyrics, want_sort,
-                scan=(i == total - 1)))
+            prepared.append({
+                "local": out, "fname": fname, "source": "file",
+                "want_meta": want_meta, "want_lyrics": want_lyrics,
+                "sort": want_sort,
+                # Cue tags are authoritative: enrichment may add
+                # lyrics/cover but must not overwrite them (1.5.0).
+                "known": meta})
+        saved = await save_batch(prepared)
         first = saved[0]
+        first["rel_paths"] = _result_rel_paths(saved)
         first["via"] = "cue"
         first["scan_triggered"] = saved[-1]["scan_triggered"]
         if len(saved) > 1:
@@ -2813,8 +3544,13 @@ async def upload_complete(request: Request,
     except Exception:
         raise HTTPException(400, "Body must be JSON: {\"upload_id\": ...}")
     upload_id = str((body or {}).get("upload_id") or "")
-    dirpath, meta = _chunk_load(upload_id)
+    _chunk_load(upload_id)
     async with _chunk_lock(upload_id):
+        # Reload inside the lock (1.5.0): a concurrent complete
+        # that already landed must be seen here, or its album is
+        # saved a second time (or the retry 500s on the missing
+        # data file).
+        dirpath, meta = _chunk_load(upload_id)
         # Idempotent: if the first complete's response was lost
         # (proxy timeout, dropped connection) the client asks again
         # and gets the stored result — never a second copy of the
@@ -2828,15 +3564,24 @@ async def upload_complete(request: Request,
         data_path = _chunk_data_path(dirpath, meta)
         # Integrity: when the client sends the file's SHA-256, the
         # assembled bytes must match it before anything is saved.
+        # The digest is computed either way: it keys the
+        # saved-source record (1.5.0), so the same file completed
+        # through a fresh session returns the stored result.
         sha = str(body.get("sha256") or "").strip().lower()
-        if sha:
-            digest = await asyncio.to_thread(_sha256_file, data_path)
-            if digest != sha:
-                shutil.rmtree(dirpath, ignore_errors=True)
-                _chunk_locks.pop(upload_id, None)
-                raise HTTPException(
-                    422, "The uploaded bytes do not match the file's "
-                         "checksum; the session was discarded")
+        digest = await asyncio.to_thread(_sha256_file, data_path)
+        if sha and digest != sha:
+            shutil.rmtree(dirpath, ignore_errors=True)
+            _chunk_locks.pop(upload_id, None)
+            raise HTTPException(
+                422, "The uploaded bytes do not match the file's "
+                     "checksum; the session was discarded")
+        cue_text = str(body.get("cue") or "")
+        source_key = "sha256:" + digest
+        if cue_text.strip():
+            # Same audio with and without a cue sheet are different
+            # saves (split tracks vs one file).
+            source_key += ":cue:" + hashlib.sha256(
+                cue_text.encode()).hexdigest()
         overrides = body.get("tag_overrides")
         if not isinstance(overrides, dict):
             overrides = None
@@ -2848,8 +3593,23 @@ async def upload_complete(request: Request,
                 lyrics_text = lyrics_b64.decode("utf-8")
             except Exception:
                 lyrics_text = None
+        stored = saved_lookup(source_key)
+        if stored is not None:
+            # Same bytes completed before: stored result, with any
+            # fresh tag edits / cover / lyrics still applied.
+            try:
+                os.unlink(data_path)
+            except OSError:
+                pass
+            if overrides or cover or lyrics_text:
+                stored = await _apply_tag_overrides(
+                    stored, overrides, cover, lyrics_text)
+            meta["state"] = "done"
+            meta["result"] = stored
+            meta["touched"] = time.time()
+            _chunk_store(dirpath, meta)
+            return stored
         try:
-            cue_text = str(body.get("cue") or "")
             ext = os.path.splitext(meta["filename"])[1].lower()
             if cue_text.strip():
                 result = await _save_cue_upload(
@@ -2864,19 +3624,22 @@ async def upload_complete(request: Request,
             else:
                 # Bundled sidecars ride the chunked path too (cover
                 # image, lyrics text) with the same "bundled always
-                # wins" rule as the classic multipart upload.
+                # wins" rule as the classic multipart upload. Tag
+                # overrides land before sorting (1.5.0).
                 result = await save_processed(
                     data_path, meta["filename"], "file",
                     _flag(body.get("enrich")), _flag(body.get("lyrics")),
                     _flag(body.get("sort")), bundled_cover=cover,
-                    bundled_lyrics=lyrics_text)
-                if overrides:
-                    result = await _apply_tag_overrides(
-                        result, overrides, None)
+                    bundled_lyrics=lyrics_text,
+                    tag_overrides=overrides)
         except HTTPException:
             shutil.rmtree(dirpath, ignore_errors=True)
             _chunk_locks.pop(upload_id, None)
             raise
+        saved_store(source_key, result,
+                    result.get("rel_paths")
+                    or ([result["rel_path"]]
+                        if result.get("rel_path") else []))
         # Success: keep only the receipt (meta + result) for the
         # session's remaining TTL so a lost response is recoverable
         # from /upload/status; the bytes live in the library now.
@@ -3030,21 +3793,29 @@ async def create_playlist(request: Request,
 
     # Song ids ride the query string, so long playlists go in
     # batches: create (or replace) with the first, append the rest.
+    # The Subsonic parameter is "name" (1.5.0: "playlistName" made
+    # every new playlist fail, and a refused refill still reported
+    # created: true).
     first_batch, rest = ids[:150], ids[150:]
     if existing_id:
         resp = await _subsonic("createPlaylist", {
             "playlistId": existing_id, "songId": first_batch})
     else:
         resp = await _subsonic("createPlaylist", {
-            "playlistName": name, "songId": first_batch})
-    playlist = (resp or {}).get("playlist") or {}
+            "name": name, "songId": first_batch})
+    if resp is None:
+        raise HTTPException(502, "Navidrome refused to create the playlist")
+    playlist = resp.get("playlist") or {}
     playlist_id = playlist.get("id") or existing_id
     if not playlist_id:
         raise HTTPException(502, "Navidrome refused to create the playlist")
     while rest:
         batch, rest = rest[:150], rest[150:]
-        await _subsonic("updatePlaylist", {
-            "playlistId": playlist_id, "songIdToAdd": batch})
+        if await _subsonic("updatePlaylist", {
+                "playlistId": playlist_id,
+                "songIdToAdd": batch}) is None:
+            raise HTTPException(
+                502, "Navidrome refused to finish the playlist")
     return {"created": True, "updated": bool(existing_id), "name": name,
             "playlist_id": playlist_id,
             "song_count": playlist.get("songCount", len(ids)),

@@ -20,7 +20,7 @@ DATA = os.path.join(TMP, "data")
 os.makedirs(LIB)
 os.makedirs(DATA)
 TOK = "test" + "-token-" + "123"
-os.environ.update(
+os.environ.update(ALLOW_PRIVATE_URLS="1", 
     LIBRARY_DIR=LIB, DATA_DIR=DATA, UPLOAD_TOKEN=TOK,
     NAVIDROME_URL="", NAVIDROME_USER="", NAVIDROME_PASSWORD="",
     TORBOX_API_KEY="", PREMIUMIZE_API_KEY="")
